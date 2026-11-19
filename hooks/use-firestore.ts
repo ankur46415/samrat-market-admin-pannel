@@ -325,8 +325,8 @@ export function useProducts() {
     return result.productId
   }, [batchService])
 
-  const getProductByBarcode = useCallback(async (barcode: string) => {
-    return batchService.getProductByBarcode(barcode)
+  const getProductByBarcode = useCallback(async (barcode: string, mrp?: number) => {
+    return batchService.getProductByBarcode(barcode, mrp)
   }, [batchService])
 
   const updateProduct = useCallback(async (id: string, data: Partial<Product>) => {
@@ -541,8 +541,8 @@ export function useProducts() {
     return addDraftProductDoc(db, input)
   }, [])
 
-  const getDraftByBarcode = useCallback(async (barcode: string) => {
-    return getDraftProductByBarcode(db, barcode)
+  const getDraftByBarcode = useCallback(async (barcode: string, mrp?: number) => {
+    return getDraftProductByBarcode(db, barcode, mrp)
   }, [])
 
   const moveToDraftList = useCallback(async (productId: string) => {

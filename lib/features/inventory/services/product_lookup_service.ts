@@ -38,7 +38,7 @@ function withLookupTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
 }
 
 /** Barcode, normalized barcode, or Firestore product document id. Falls back to IndexedDB cache. */
-export async function lookupProductByScanCode(code: string): Promise<Product | null> {
+export async function lookupProductByScanCode(code: string, mrp?: number): Promise<Product | null> {
   const trimmed = code.trim()
   if (!trimmed) return null
   const normalized = normalizeScannedBarcode(trimmed) || trimmed
@@ -46,18 +46,42 @@ export async function lookupProductByScanCode(code: string): Promise<Product | n
   const fromDoc = async (productId: string): Promise<Product | null> => {
     const snap = await getDoc(doc(db, col("products"), productId))
     if (!snap.exists()) return null
-    return productFromData(snap.id, snap.data() as Record<string, unknown>)
+    const data = snap.data() as Record<string, unknown>
+    if (mrp != null && Number.isFinite(mrp) && mrp > 0) {
+      const docMrp = Number(data.mrp ?? 0)
+      if (docMrp !== mrp) return null
+    }
+    return productFromData(snap.id, data)
   }
 
   const fromBarcodeField = async (value: string): Promise<Product | null> => {
     const q = query(
       collection(db, col("products")),
-      where("barcode", "==", value),
-      limit(1)
+      where("barcode", "==", value)
     )
     const snap = await getDocs(q)
     if (snap.empty) return null
-    const d = snap.docs[0]!
+    let d = snap.docs[0]!
+    if (mrp != null && Number.isFinite(mrp) && mrp > 0) {
+      const matched = snap.docs.find((docItem) => {
+        const m = Number((docItem.data() as Record<string, unknown>).mrp ?? 0)
+        return Number.isFinite(m) && m === mrp
+      })
+      if (!matched) return null
+      d = matched
+    } else if (snap.docs.length > 1) {
+      const withoutMrp = snap.docs.filter((docItem) => {
+        const m = Number((docItem.data() as Record<string, unknown>).mrp ?? 0)
+        return !Number.isFinite(m) || m <= 0
+      })
+      if (withoutMrp.length === 1) {
+        d = withoutMrp[0]!
+      } else if (withoutMrp.length === 0) {
+        return null
+      } else {
+        d = withoutMrp[0]!
+      }
+    }
     return productFromData(d.id, d.data() as Record<string, unknown>)
   }
 
@@ -80,7 +104,14 @@ export async function lookupProductByScanCode(code: string): Promise<Product | n
   const cachedRef = await lookupProductFromIdb(trimmed)
   if (!cachedRef?.id) return null
   const rows = await loadProductCache()
-  const full = rows.find((row) => row.id === cachedRef.id)
+  let full = rows.find((row) => row.id === cachedRef.id)
+  if (mrp != null && Number.isFinite(mrp) && mrp > 0) {
+    const matched = rows.find(
+      (row) => (row.barcode === trimmed || row.barcode === normalized) && row.mrp === mrp
+    )
+    if (matched) full = matched
+    else if (full && full.mrp !== mrp) return null
+  }
   if (full) return cachedToProduct(full)
   return cachedToProduct({
     id: cachedRef.id,

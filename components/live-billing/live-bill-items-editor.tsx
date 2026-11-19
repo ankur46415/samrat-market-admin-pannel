@@ -29,6 +29,7 @@ export type EditableLiveItem = {
   quantity: number
   discountPercent: number
   mrp?: number
+  productId?: string
   updatedAtMs?: number
 }
 

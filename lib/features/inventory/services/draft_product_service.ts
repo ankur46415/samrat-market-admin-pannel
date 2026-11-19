@@ -62,26 +62,45 @@ function draftBarcodeValues(data: Record<string, unknown>, docId: string): unkno
 
 export async function findDraftProductSnap(
   db: Firestore,
-  barcode: string
+  barcode: string,
+  mrp?: number
 ): Promise<QueryDocumentSnapshot | null> {
   const scanned = normalizeScannedBarcode(barcode)
   if (!scanned) return null
 
   const byId = await getDoc(doc(db, col("draft_products"), scanned))
-  if (byId.exists()) return byId as QueryDocumentSnapshot
+  if (byId.exists()) {
+    if (mrp != null && Number.isFinite(mrp) && mrp > 0) {
+      const data = byId.data() as Record<string, unknown>
+      if (Number(data.mrp ?? 0) === mrp) return byId as QueryDocumentSnapshot
+    } else {
+      return byId as QueryDocumentSnapshot
+    }
+  }
 
   for (const value of barcodeQueryValues(scanned)) {
     const snap = await getDocs(
-      query(collection(db, col("draft_products")), where("barcode", "==", value), limit(1))
+      query(collection(db, col("draft_products")), where("barcode", "==", value))
     )
-    if (!snap.empty) return snap.docs[0]
+    if (!snap.empty) {
+      if (mrp != null && Number.isFinite(mrp) && mrp > 0) {
+        const matched = snap.docs.find((d) => Number((d.data() as Record<string, unknown>).mrp ?? 0) === mrp)
+        if (matched) return matched
+      } else {
+        return snap.docs[0]
+      }
+    }
   }
 
   const all = await getDocs(collection(db, col("draft_products")))
   for (const row of all.docs) {
     const data = row.data() as Record<string, unknown>
     if (draftBarcodeValues(data, row.id).some((value) => barcodesLooseMatch(value, scanned))) {
-      return row
+      if (mrp != null && Number.isFinite(mrp) && mrp > 0) {
+        if (Number(data.mrp ?? 0) === mrp) return row
+      } else {
+        return row
+      }
     }
   }
   return null
@@ -89,9 +108,10 @@ export async function findDraftProductSnap(
 
 export async function getDraftProductByBarcode(
   db: Firestore,
-  barcode: string
+  barcode: string,
+  mrp?: number
 ): Promise<{ id: string } | null> {
-  const hit = await findDraftProductSnap(db, barcode)
+  const hit = await findDraftProductSnap(db, barcode, mrp)
   return hit ? { id: hit.id } : null
 }
 
@@ -99,6 +119,20 @@ export async function addDraftProductDoc(
   db: Firestore,
   input: DraftProductInput
 ): Promise<string> {
+  const barcode = input.barcode.trim()
+  if (!barcode) throw new Error("Barcode is required")
+
+  const batchService = new InventoryBatchService(db)
+  const live = await batchService.getProductByBarcode(barcode, input.mrp)
+  if (live) {
+    throw new Error("This barcode with the same MRP is already on All Products")
+  }
+
+  const otherDraft = await getDraftProductByBarcode(db, barcode, input.mrp)
+  if (otherDraft) {
+    throw new Error("Another draft already uses this barcode and MRP")
+  }
+
   const now = Timestamp.now()
   const payload = {
     ...draftPayloadFromInput(input),
@@ -204,15 +238,15 @@ export async function updateDraftProduct(
   const existing = await getDoc(draftRef)
   if (!existing.exists()) throw new Error("Draft entry not found")
 
-  const otherDraft = await getDraftProductByBarcode(db, barcode)
+  const otherDraft = await getDraftProductByBarcode(db, barcode, input.mrp)
   if (otherDraft && otherDraft.id !== draftId) {
-    throw new Error("Another draft already uses this barcode")
+    throw new Error("Another draft already uses this barcode and MRP")
   }
 
   const batchService = new InventoryBatchService(db)
-  const live = await batchService.getProductByBarcode(barcode)
+  const live = await batchService.getProductByBarcode(barcode, input.mrp)
   if (live) {
-    throw new Error("This barcode is already on All Products")
+    throw new Error("This barcode with the same MRP is already on All Products")
   }
 
   await updateDoc(draftRef, draftPayloadFromInput(input))
@@ -304,9 +338,10 @@ export async function moveProductToDraftList(
     throw new Error("Product has no barcode")
   }
 
-  const existingDraft = await getDraftProductByBarcode(db, barcode)
+  const productMrp = typeof data.mrp === "number" && Number.isFinite(data.mrp) ? data.mrp : undefined
+  const existingDraft = await getDraftProductByBarcode(db, barcode, productMrp)
   if (existingDraft) {
-    throw new Error("This barcode is already in Draft Entries")
+    throw new Error("This barcode with the same MRP is already in Draft Entries")
   }
 
   const batchesSnap = await getDocs(collection(db, col("products"), productId, "batches"))

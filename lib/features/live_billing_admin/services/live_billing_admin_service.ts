@@ -14,9 +14,11 @@ import {
   getBarcodeLookupCandidates,
   normalizeScannedBarcode,
   findCachedProductByBarcode,
+  barcodesLooseMatch,
   liveSessionItemQuantity,
   type BarcodeProductRef,
 } from "@/lib/stock"
+import { loadProductCache, lookupProductFromIdb } from "@/lib/offline/product-cache"
 
 import {
   clampDiscountPercent,
@@ -65,6 +67,18 @@ export interface LiveBillingLineItem {
   quantity: number
   discountPercent?: number
   mrp?: number
+  productId?: string
+}
+
+export interface BillingProductCandidate {
+  productId: string
+  barcode: string
+  name: string
+  price: number
+  mrp?: number
+  discountPercent?: number
+  stock: number
+  unit?: string
 }
 
 export interface CheckoutCustomerInfo {
@@ -140,17 +154,48 @@ async function deductStockForLineItem(
   itemPayload: LiveBillingLineItem
 ): Promise<void> {
   try {
-    const productQuery = query(
-      collection(db, col("products")),
-      where("barcode", "==", itemPayload.barcode),
-      limit(1)
-    )
+    let productDoc: any = null
 
-    const productSnap = await getDocs(productQuery)
+    if (itemPayload.productId) {
+      const directRef = doc(
+        db,
+        col("products"),
+        itemPayload.productId
+      )
+      const directSnap = await getDoc(directRef)
+      if (directSnap.exists()) {
+        productDoc = directSnap
+      }
+    }
 
-    let productDoc = productSnap.empty
-      ? null
-      : productSnap.docs[0]
+    if (!productDoc && itemPayload.mrp != null && itemPayload.mrp > 0) {
+      const barcodeClean =
+        normalizeScannedBarcode(itemPayload.barcode) || itemPayload.barcode.trim()
+      const mrpQuery = query(
+        collection(db, col("products")),
+        where("barcode", "==", barcodeClean)
+      )
+      const snap = await getDocs(mrpQuery)
+      const matching = snap.docs.find(
+        (d) => firestoreNumber((d.data() as Record<string, unknown>).mrp, 0) === itemPayload.mrp
+      )
+      if (matching) {
+        productDoc = matching
+      }
+    }
+
+    if (!productDoc) {
+      const barcodeClean =
+        normalizeScannedBarcode(itemPayload.barcode) || itemPayload.barcode.trim()
+      const productQuery = query(
+        collection(db, col("products")),
+        where("barcode", "==", barcodeClean)
+      )
+      const productSnap = await getDocs(productQuery)
+      if (productSnap.docs.length === 1) {
+        productDoc = productSnap.docs[0]
+      }
+    }
 
     if (!productDoc) {
       const directRef = doc(
@@ -162,8 +207,7 @@ async function deductStockForLineItem(
       const directSnap = await getDoc(directRef)
 
       if (directSnap.exists()) {
-        productDoc =
-          directSnap as typeof productSnap.docs[0]
+        productDoc = directSnap
       }
     }
 
@@ -747,6 +791,10 @@ export async function completeLiveBillingSession(
       0
     )
 
+    const productId = typeof itemData.productId === "string" && itemData.productId.trim()
+      ? itemData.productId.trim()
+      : undefined
+
     lineItems.push({
       barcode,
       name: String(
@@ -761,6 +809,7 @@ export async function completeLiveBillingSession(
             mrp: mrpRaw,
           }
         : {}),
+      ...(productId ? { productId } : {}),
     })
   }
 
@@ -937,13 +986,7 @@ function toBillingProduct(
   docId: string,
   data: Record<string, unknown>,
   scanned: string
-): {
-  barcode: string
-  name: string
-  price: number
-  mrp?: number
-  discountPercent?: number
-} {
+): BillingProductCandidate {
   const storedBarcode =
     normalizeScannedBarcode(
       String(data.barcode ?? "")
@@ -960,35 +1003,185 @@ function toBillingProduct(
         0
       ),
       discountPercent:
-        firestoreNumber(
-          data.discountPercent,
-          0
+        clampDiscountPercent(
+          firestoreNumber(
+            data.discountPercent,
+            0
+          )
         ),
     })
 
   return {
+    productId: docId,
     barcode:
       storedBarcode ||
-      scanned ||
-      docId,
-
+      docId ||
+      scanned,
     name:
       String(data.name ?? "").trim() ||
       storedBarcode ||
       scanned ||
       docId,
-
     price: billed.price,
     discountPercent:
       billed.discountPercent,
-
     ...(billed.mrp &&
     billed.mrp > 0
       ? {
           mrp: billed.mrp,
         }
       : {}),
+    stock: firestoreNumber(data.stock, 0),
+    unit: String(data.unit ?? data.units ?? "pcs"),
   }
+}
+
+export async function lookupProductsForBilling(
+  barcode: string,
+  cachedProducts?: BarcodeProductRef[]
+): Promise<BillingProductCandidate[]> {
+  const scanned =
+    normalizeScannedBarcode(barcode)
+
+  if (!scanned) return []
+
+  /*
+   * Fastest path when the billing page already
+   * has cached product data.
+   */
+  if (cachedProducts && cachedProducts.length > 0) {
+    const matchedRefs = cachedProducts.filter((p) =>
+      barcodesLooseMatch(p.barcode ?? "", scanned) ||
+      barcodesLooseMatch(p.id, scanned) ||
+      (p.barcodeKeys ?? []).some((k) => barcodesLooseMatch(k, scanned))
+    )
+    if (matchedRefs.length > 0) {
+      let fullRows: any[] = []
+      try {
+        fullRows = await loadProductCache()
+      } catch {}
+      const fullMap = new Map(fullRows.map((r) => [r.id, r]))
+
+      return matchedRefs.map((cached) => {
+        const full = fullMap.get(cached.id)
+        const storedBarcode = normalizeScannedBarcode(cached.barcode ?? "")
+        const billed = billingLineFromCatalog({
+          price: cached.price,
+          mrp: cached.mrp,
+          discountPercent: cached.discountPercent,
+        })
+        return {
+          productId: cached.id,
+          barcode: storedBarcode || cached.id,
+          name: cached.name,
+          price: billed.price,
+          discountPercent: billed.discountPercent,
+          ...(billed.mrp && billed.mrp > 0 ? { mrp: billed.mrp } : {}),
+          stock: full?.stock ?? 0,
+          unit: full?.unit || "pcs",
+        }
+      })
+    }
+  }
+
+  /*
+   * Query Firestore products collection
+   */
+  const candidateDocs = new Map<string, { id: string; data: Record<string, unknown> }>()
+
+  // 1. Direct doc lookup by ID
+  try {
+    const byId = await getDoc(
+      doc(
+        db,
+        col("products"),
+        scanned
+      )
+    )
+    if (byId.exists()) {
+      candidateDocs.set(byId.id, { id: byId.id, data: byId.data() as Record<string, unknown> })
+    }
+  } catch (err) {
+    console.warn("lookupProductsForBilling: direct lookup failed", err)
+  }
+
+  // 2. Barcode query
+  for (const value of barcodeQueryValues(scanned)) {
+    try {
+      const byBarcode = await getDocs(
+        query(
+          collection(db, col("products")),
+          where("barcode", "==", value)
+        )
+      )
+      for (const d of byBarcode.docs) {
+        candidateDocs.set(d.id, { id: d.id, data: d.data() as Record<string, unknown> })
+      }
+    } catch (err) {
+      console.warn("lookupProductsForBilling: query failed for value", value, err)
+    }
+  }
+
+  if (candidateDocs.size > 0) {
+    const results: BillingProductCandidate[] = []
+    for (const item of candidateDocs.values()) {
+      results.push(toBillingProduct(item.id, item.data, scanned))
+    }
+    return results
+  }
+
+  // 3. Draft products check
+  try {
+    const draftHit = await findDraftProductSnap(db, scanned)
+    if (draftHit) {
+      const data = draftHit.data() as Record<string, unknown>
+      if (!isDraftBillableStatus(data.status)) {
+        throw new Error(DRAFT_BILLING_BLOCKED_MESSAGE)
+      }
+      return [toBillingProduct(draftHit.id, data, scanned)]
+    }
+  } catch (draftErr) {
+    if (draftErr instanceof Error && draftErr.message === DRAFT_BILLING_BLOCKED_MESSAGE) {
+      throw draftErr
+    }
+  }
+
+  // 4. Offline IDB cache
+  try {
+    const cachedRef = await lookupProductFromIdb(scanned)
+    if (cachedRef?.id) {
+      const rows = await loadProductCache()
+      const matches = rows.filter((r) =>
+        barcodesLooseMatch(r.barcode ?? "", scanned) ||
+        barcodesLooseMatch(r.id, scanned) ||
+        (r.barcodeKeys ?? []).some((k) => barcodesLooseMatch(k, scanned))
+      )
+      if (matches.length > 0) {
+        return matches.map((m) => {
+          const storedBarcode = normalizeScannedBarcode(m.barcode ?? "")
+          const billed = billingLineFromCatalog({
+            price: m.price,
+            mrp: m.mrp,
+            discountPercent: m.discountPercent,
+          })
+          return {
+            productId: m.id,
+            barcode: storedBarcode || m.id,
+            name: m.name,
+            price: billed.price,
+            discountPercent: billed.discountPercent,
+            ...(billed.mrp && billed.mrp > 0 ? { mrp: billed.mrp } : {}),
+            stock: m.stock ?? 0,
+            unit: m.unit || "pcs",
+          }
+        })
+      }
+    }
+  } catch (idbErr) {
+    console.warn("lookupProductsForBilling: IDB lookup failed", idbErr)
+  }
+
+  return []
 }
 
 export async function lookupProductForBilling(
@@ -1000,108 +1193,19 @@ export async function lookupProductForBilling(
   price: number
   mrp?: number
   discountPercent?: number
+  productId?: string
 } | null> {
-  const scanned =
-    normalizeScannedBarcode(barcode)
-
-  if (!scanned) return null
-
-  /*
-   * Fastest path when the billing page already
-   * has cached product data.
-   */
-  const cached = cachedProducts
-    ? findCachedProductByBarcode(
-        cachedProducts,
-        scanned
-      )
-    : null
-
-  if (cached) {
-    const storedBarcode =
-      normalizeScannedBarcode(
-        cached.barcode ?? ""
-      )
-
-    const billed =
-      billingLineFromCatalog({
-        price: cached.price,
-        mrp: cached.mrp,
-        discountPercent:
-          cached.discountPercent,
-      })
-
-    return {
-      barcode:
-        storedBarcode || cached.id,
-      name: cached.name,
-      price: billed.price,
-      discountPercent:
-        billed.discountPercent,
-
-      ...(billed.mrp &&
-      billed.mrp > 0
-        ? {
-            mrp: billed.mrp,
-          }
-        : {}),
-    }
+  const products = await lookupProductsForBilling(barcode, cachedProducts)
+  if (products.length === 0) return null
+  const p = products[0]
+  return {
+    productId: p.productId,
+    barcode: p.barcode,
+    name: p.name,
+    price: p.price,
+    discountPercent: p.discountPercent,
+    ...(p.mrp && p.mrp > 0 ? { mrp: p.mrp } : {}),
   }
-
-  /*
-   * Fast direct document-id lookup.
-   */
-  const byId = await getDoc(
-    doc(
-      db,
-      col("products"),
-      scanned
-    )
-  )
-
-  if (byId.exists()) {
-    return toBillingProduct(
-      byId.id,
-      byId.data() as Record<string, unknown>,
-      scanned
-    )
-  }
-
-  /*
-   * Targeted barcode query.
-   *
-   * This replaces any full products collection scan.
-   */
-  for (const value of barcodeQueryValues(scanned)) {
-    const byBarcode = await getDocs(
-      query(
-        collection(db, col("products")),
-        where("barcode", "==", value),
-        limit(1)
-      )
-    )
-
-    if (!byBarcode.empty) {
-      const hit = byBarcode.docs[0]
-
-      return toBillingProduct(
-        hit.id,
-        hit.data() as Record<string, unknown>,
-        scanned
-      )
-    }
-  }
-
-  const draftHit = await findDraftProductSnap(db, scanned)
-  if (draftHit) {
-    const data = draftHit.data() as Record<string, unknown>
-    if (!isDraftBillableStatus(data.status)) {
-      throw new Error(DRAFT_BILLING_BLOCKED_MESSAGE)
-    }
-    return toBillingProduct(draftHit.id, data, scanned)
-  }
-
-  return null
 }
 
 /**
@@ -1116,47 +1220,44 @@ export async function lookupProductForBilling(
  */
 async function findSessionItemRef(
   sessionId: string,
-  ...barcodes: string[]
+  barcode: string,
+  mrp?: number,
+  productId?: string
 ): Promise<DocumentReference | null> {
+  const targetDocId = toSessionItemDocId(barcode, mrp, productId)
+  const directRef = doc(
+    db,
+    col("live_sessions"),
+    sessionId,
+    "items",
+    targetDocId
+  )
+
+  const directSnap = await getDoc(directRef)
+  if (directSnap.exists()) {
+    return directRef
+  }
+
   const candidates = new Set<string>()
-
-  for (const raw of barcodes) {
-    for (const c of getBarcodeLookupCandidates(raw)) {
-      candidates.add(c)
-    }
+  for (const c of getBarcodeLookupCandidates(barcode)) {
+    candidates.add(toSessionItemDocId(c, mrp, productId))
+    candidates.add(c)
   }
 
-  if (candidates.size === 0) {
-    return null
-  }
-
-  /*
-   * Fast path:
-   * Admin scanner uses document ID derived from barcode.
-   */
   for (const candidate of candidates) {
-    const directRef = doc(
+    const candidateRef = doc(
       db,
       col("live_sessions"),
       sessionId,
       "items",
-      toSessionItemDocId(candidate)
+      candidate
     )
-
-    const directSnap = await getDoc(
-      directRef
-    )
-
-    if (directSnap.exists()) {
-      return directRef
+    const candidateSnap = await getDoc(candidateRef)
+    if (candidateSnap.exists()) {
+      return candidateRef
     }
   }
 
-  /*
-   * Slow compatibility path:
-   * Legacy/mobile sessions may use non-standard
-   * item document IDs.
-   */
   const itemsSnap = await getDocs(
     collection(
       db,
@@ -1170,21 +1271,27 @@ async function findSessionItemRef(
     const data =
       itemDoc.data() as Record<string, unknown>
 
+    const itemBarcode = String(data.barcode ?? "")
+    const itemMrp = firestoreNumber(data.mrp, 0)
+    const itemProductId = String(data.productId ?? "")
+
     const barcodesToCheck = [
-      String(data.barcode ?? ""),
+      itemBarcode,
       itemDoc.id,
     ]
 
-    for (const raw of barcodesToCheck) {
-      if (!raw) continue
+    const matchesBarcode = barcodesToCheck.some((raw) =>
+      Boolean(raw) && (getBarcodeLookupCandidates(raw).some((c) => candidates.has(c)) || barcodesLooseMatch(raw, barcode))
+    )
 
-      if (
-        getBarcodeLookupCandidates(raw).some(
-          (c) => candidates.has(c)
-        )
-      ) {
-        return itemDoc.ref
-      }
+    if (!matchesBarcode) continue
+
+    if (mrp != null && mrp > 0) {
+      if (itemMrp === mrp) return itemDoc.ref
+    } else if (productId && itemProductId === productId) {
+      return itemDoc.ref
+    } else if (!mrp && itemMrp === 0) {
+      return itemDoc.ref
     }
   }
 
@@ -1220,7 +1327,8 @@ export async function scanItemIntoSession(
     await findSessionItemRef(
       sessionId,
       product.barcode,
-      cleaned
+      product.mrp,
+      product.productId
     )
 
   const billedDiscount =
@@ -1296,7 +1404,9 @@ export async function scanItemIntoSession(
     sessionId,
     "items",
     toSessionItemDocId(
-      product.barcode
+      product.barcode,
+      product.mrp,
+      product.productId
     )
   )
 
@@ -1316,6 +1426,12 @@ export async function scanItemIntoSession(
       ? {
           discountPercent:
             billedDiscount,
+        }
+      : {}),
+
+    ...(product.productId
+      ? {
+          productId: product.productId,
         }
       : {}),
 
@@ -1348,6 +1464,7 @@ export type PendingScanLine = {
   quantity: number
   discountPercent?: number
   mrp?: number
+  productId?: string
 }
 
 /** Add a previewed scan to the bill. Edits apply to this bill line only, not inventory. */
@@ -1365,8 +1482,9 @@ export async function commitScannedItemToSession(
   if (!Number.isFinite(price)) throw new Error("Enter a valid price")
   const discountPercent = clampDiscountPercent(input.discountPercent ?? 0)
   const mrp = input.mrp && input.mrp > 0 ? input.mrp : undefined
+  const productId = input.productId?.trim() || undefined
 
-  const existingRef = await findSessionItemRef(sessionId, barcode)
+  const existingRef = await findSessionItemRef(sessionId, barcode, mrp, productId)
   const payload = {
     barcode,
     name,
@@ -1374,6 +1492,7 @@ export async function commitScannedItemToSession(
     discountPercent,
     updatedAt: serverTimestamp(),
     ...(mrp ? { mrp } : {}),
+    ...(productId ? { productId } : {}),
   }
 
   if (existingRef) {
@@ -1401,10 +1520,12 @@ export async function commitScannedItemToSession(
       quantity: qty > 0 ? qty : addQty,
       discountPercent,
       ...(mrp ? { mrp } : {}),
+      ...(productId ? { productId } : {}),
     }
   }
 
-  const itemRef = doc(db, col("live_sessions"), sessionId, "items", toSessionItemDocId(barcode))
+  const targetDocId = toSessionItemDocId(barcode, mrp, productId)
+  const itemRef = doc(db, col("live_sessions"), sessionId, "items", targetDocId)
   await setDoc(itemRef, {
     ...payload,
     quantity: addQty,
@@ -1418,16 +1539,26 @@ export async function commitScannedItemToSession(
     quantity: addQty,
     discountPercent,
     ...(mrp ? { mrp } : {}),
+    ...(productId ? { productId } : {}),
   }
 }
 
 export function toSessionItemDocId(
-  barcode: string
+  barcode: string,
+  mrp?: number,
+  productId?: string
 ): string {
-  return barcode.replace(
+  const cleanBarcode = barcode.replace(
     /[/\\]/g,
     "_"
   )
+  if (mrp != null && Number.isFinite(mrp) && mrp > 0) {
+    return `${cleanBarcode}_mrp_${String(mrp).replace(/[.\s]/g, "_")}`
+  }
+  if (productId && productId.trim() && productId !== barcode) {
+    return `${cleanBarcode}_${productId.replace(/[/\\]/g, "_")}`
+  }
+  return cleanBarcode
 }
 
 function newManualItemDocId(): string {

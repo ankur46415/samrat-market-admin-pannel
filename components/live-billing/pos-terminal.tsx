@@ -28,7 +28,8 @@ import {
 import { toast } from "sonner"
 import { useSessionUser } from "@/lib/auth-session"
 import { usePosSession } from "@/hooks/use-pos-session"
-import { usePosScanner } from "@/hooks/use-pos-scanner"
+import { usePosScanner, type PosScanResult } from "@/hooks/use-pos-scanner"
+import { PosMrpSelectDialog } from "@/components/live-billing/pos-mrp-select-dialog"
 import { usePosCustomerLookup } from "@/hooks/use-pos-customer-lookup"
 import {
   createCustomer,
@@ -227,6 +228,7 @@ export function PosTerminal({
     quantity: number
     discountPercent: number
     mrp?: number
+    productId?: string
   } | null>(null)
   const [pendingEditing, setPendingEditing] = useState(false)
   const [addingPending, setAddingPending] = useState(false)
@@ -313,6 +315,9 @@ export function PosTerminal({
       !scanLocked,
     locked: scanLocked,
     lookupItem: offlineMode ? (barcode, cache) => localCart.previewProduct(barcode, cache) : undefined,
+    lookupMultipleItems: offlineMode
+      ? (barcode, cache) => localCart.previewProducts(barcode, cache)
+      : undefined,
   })
 
   const displayItems = useMemo(() => {
@@ -337,6 +342,7 @@ export function PosTerminal({
       quantity: scanner.lastScan.quantity || 1,
       discountPercent: scanner.lastScan.discountPercent ?? 0,
       ...(scanner.lastScan.mrp && scanner.lastScan.mrp > 0 ? { mrp: scanner.lastScan.mrp } : {}),
+      ...(scanner.lastScan.productId ? { productId: scanner.lastScan.productId } : {}),
     })
     setPendingEditing(false)
     setSelectedIndex(0)
@@ -358,6 +364,7 @@ export function PosTerminal({
     editingItemId != null ||
     pendingEditing ||
     scanLocked ||
+    Boolean(scanner.multipleMatches) ||
     view !== "billing" ||
     itemsLoading ||
     booting
@@ -2308,6 +2315,19 @@ export function PosTerminal({
         ) : null}
       </div>
 
+      <PosMrpSelectDialog
+        open={Boolean(scanner.multipleMatches)}
+        barcode={scanner.multipleMatches?.barcode ?? null}
+        candidates={scanner.multipleMatches?.candidates ?? []}
+        onSelect={(candidate: PosScanResult) => {
+          scanner.selectMrpCandidate(candidate)
+        }}
+        onDismiss={() => {
+          scanner.clearMultipleMatches()
+          focusScanInput()
+        }}
+      />
+
       <PosNotFoundDialog
         open={Boolean(notFoundAlert)}
         barcode={notFoundAlert}
@@ -2325,7 +2345,7 @@ export function PosTerminal({
         title="Scan products for bill"
         toastOnScan={false}
         onScan={(code) => {
-          if (scanLocked) {
+          if (scanLocked || scanner.multipleMatches) {
             playScanLocked()
             toast.warning("Add or Remove this item before scanning the next")
             setCameraScanOpen(false)

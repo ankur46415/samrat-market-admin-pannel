@@ -203,10 +203,11 @@ export default function AddProductPage() {
     setLoading(true)
 
     try {
-      const existing = await lookupProductByScanCode(formData.barcode.trim())
-      const pendingDraft = existing ? null : await getDraftByBarcode(formData.barcode)
+      const formMrp = formData.mrp.trim() ? parseFloat(formData.mrp) : undefined
+      const existing = await lookupProductByScanCode(formData.barcode.trim(), formMrp)
+      const pendingDraft = existing ? null : await getDraftByBarcode(formData.barcode, formMrp)
       if (pendingDraft) {
-        toast.error("This barcode is already pending in Draft Entries")
+        toast.error("This barcode with the same MRP is already pending in Draft Entries")
         return
       }
 
@@ -239,8 +240,17 @@ export default function AddProductPage() {
       }
 
       let productId: string
+      let savedToLiveCatalog = false
       if (existing) {
         productId = await addProduct(productPayload)
+        savedToLiveCatalog = true
+      } else if (
+        formMrp != null &&
+        Number.isFinite(formMrp) &&
+        formMrp > 0
+      ) {
+        productId = await addProduct(productPayload)
+        savedToLiveCatalog = true
       } else {
         productId = await addDraftProduct(productPayload)
       }
@@ -248,7 +258,7 @@ export default function AddProductPage() {
       if (imageFile) {
         try {
           const imageUrl = await uploadProductImage(productId, imageFile)
-          if (existing) {
+          if (savedToLiveCatalog) {
             await updateProduct(productId, { imageUrl })
           } else {
             await updateDoc(doc(db, col("draft_products"), productId), {
@@ -262,8 +272,8 @@ export default function AddProductPage() {
         }
       }
 
-      if (existing) {
-        toast.success("Stock added.")
+      if (savedToLiveCatalog) {
+        toast.success(existing ? "Stock added." : "Product saved with this MRP.")
         router.push("/inventory")
       } else {
         toast.success("Submitted to Draft Entries for audit.")

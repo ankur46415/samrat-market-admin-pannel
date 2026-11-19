@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { normalizeScannedBarcode, type BarcodeProductRef } from "@/lib/stock"
-import { lookupProductForBilling } from "@/lib/features/live_billing_admin/services/live_billing_admin_service"
+import { lookupProductForBilling, lookupProductsForBilling } from "@/lib/features/live_billing_admin/services/live_billing_admin_service"
 import { DRAFT_BILLING_BLOCKED_MESSAGE } from "@/lib/features/inventory/services/draft_product_service"
 import { playScanFound, playScanNotFound } from "@/lib/pos-scan-sounds"
 
@@ -14,6 +14,8 @@ export type PosScanResult = {
   price: number
   discountPercent: number
   mrp?: number
+  productId?: string
+  stock?: number
 }
 
 export function usePosScanner({
@@ -22,6 +24,7 @@ export function usePosScanner({
   enabled = true,
   locked = false,
   lookupItem,
+  lookupMultipleItems,
 }: {
   sessionId: string | null
   /** Optional in-memory cache; billing scans use direct Firestore barcode queries when omitted. */
@@ -30,6 +33,7 @@ export function usePosScanner({
   /** True while a found item is waiting for Add / Remove. */
   locked?: boolean
   lookupItem?: (barcode: string, productCache: BarcodeProductRef[]) => Promise<PosScanResult | null>
+  lookupMultipleItems?: (barcode: string, productCache: BarcodeProductRef[]) => Promise<PosScanResult[]>
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
   const queueRef = useRef<string[]>([])
@@ -43,7 +47,6 @@ export function usePosScanner({
   productCacheRef.current = productCache ?? []
   sessionIdRef.current = sessionId
   enabledRef.current = enabled
-  lockedRef.current = locked
 
   const [isProcessing, setIsProcessing] = useState(false)
   const [statusMessage, setStatusMessage] = useState("Ready to scan")
@@ -54,11 +57,50 @@ export function usePosScanner({
   const [notFoundKey, setNotFoundKey] = useState(0)
   const [flashKey, setFlashKey] = useState(0)
   const [scanFieldValue, setScanFieldValue] = useState("")
+  const [multipleMatches, setMultipleMatches] = useState<{
+    barcode: string
+    candidates: PosScanResult[]
+  } | null>(null)
+
+  lockedRef.current = locked || Boolean(multipleMatches)
 
   const clearScanInput = useCallback(() => {
     setScanFieldValue("")
     if (inputRef.current) inputRef.current.value = ""
   }, [])
+
+  const clearMultipleMatches = useCallback(() => {
+    setMultipleMatches(null)
+    lockedRef.current = false
+    setStatusTone("idle")
+    setStatusMessage("Ready to scan")
+  }, [])
+
+  const selectMrpCandidate = useCallback(
+    (item: PosScanResult) => {
+      setMultipleMatches(null)
+      const result: PosScanResult = {
+        name: item.name,
+        barcode: item.barcode,
+        quantity: item.quantity || 1,
+        price: item.price,
+        discountPercent: item.discountPercent ?? 0,
+        ...(item.mrp && item.mrp > 0 ? { mrp: item.mrp } : {}),
+        productId: item.productId,
+        stock: item.stock,
+      }
+      setLastScan(result)
+      setLastFailedBarcode(null)
+      setNotFoundBarcode(null)
+      setFlashKey((k) => k + 1)
+      setStatusTone("success")
+      setStatusMessage(`Press Enter to add ${item.name} — scan locked`)
+      playScanFound()
+      lockedRef.current = true
+      clearScanInput()
+    },
+    [clearScanInput]
+  )
 
   const showScanInField = useCallback((raw: string) => {
     const barcode = normalizeScannedBarcode(raw) || raw.trim()
@@ -90,6 +132,8 @@ export function usePosScanner({
 
   const lookupItemRef = useRef(lookupItem)
   lookupItemRef.current = lookupItem
+  const lookupMultipleItemsRef = useRef(lookupMultipleItems)
+  lookupMultipleItemsRef.current = lookupMultipleItems
 
   const processQueue = useCallback(async () => {
     if (processingRef.current) return
@@ -114,11 +158,23 @@ export function usePosScanner({
         setStatusMessage(`Scanning ${barcode}…`)
 
         try {
-          const lookupFn = lookupItemRef.current ?? defaultLookupItem
-          const item = await lookupFn(barcode, productCacheRef.current)
-          if (!item) {
+          const lookupMultipleFn = lookupMultipleItemsRef.current ?? defaultLookupMultipleItems
+          const items = await lookupMultipleFn(barcode, productCacheRef.current)
+          if (!items || items.length === 0) {
             throw new Error(`Product not found for barcode: ${barcode}`)
           }
+
+          if (items.length > 1) {
+            setMultipleMatches({ barcode, candidates: items })
+            setStatusTone("processing")
+            setStatusMessage(`Multiple MRPs found for ${barcode} — select one`)
+            lockedRef.current = true
+            holdAfterFind = true
+            queueRef.current = []
+            break
+          }
+
+          const item = items[0]
           const result: PosScanResult = {
             name: item.name,
             barcode: item.barcode,
@@ -126,6 +182,8 @@ export function usePosScanner({
             price: item.price,
             discountPercent: item.discountPercent ?? 0,
             ...(item.mrp && item.mrp > 0 ? { mrp: item.mrp } : {}),
+            productId: item.productId,
+            stock: item.stock,
           }
           setLastScan(result)
           setLastFailedBarcode(null)
@@ -257,6 +315,9 @@ export function usePosScanner({
     notFoundBarcode,
     notFoundKey,
     flashKey,
+    multipleMatches,
+    clearMultipleMatches,
+    selectMrpCandidate,
     clearLastScan: () => {
       setLastScan(null)
       setStatusTone("idle")
@@ -272,15 +333,24 @@ export function usePosScanner({
   }
 }
 
-async function defaultLookupItem(barcode: string, cache: BarcodeProductRef[]): Promise<PosScanResult | null> {
-  const product = await lookupProductForBilling(barcode, cache.length ? cache : undefined)
-  if (!product) return null
-  return {
+async function defaultLookupMultipleItems(
+  barcode: string,
+  cache: BarcodeProductRef[]
+): Promise<PosScanResult[]> {
+  const products = await lookupProductsForBilling(barcode, cache.length ? cache : undefined)
+  return products.map((product) => ({
+    productId: product.productId,
     barcode: product.barcode,
     name: product.name,
     price: product.price,
     quantity: 1,
     discountPercent: product.discountPercent ?? 0,
     ...(product.mrp && product.mrp > 0 ? { mrp: product.mrp } : {}),
-  }
+    stock: product.stock,
+  }))
+}
+
+async function defaultLookupItem(barcode: string, cache: BarcodeProductRef[]): Promise<PosScanResult | null> {
+  const products = await defaultLookupMultipleItems(barcode, cache)
+  return products[0] ?? null
 }

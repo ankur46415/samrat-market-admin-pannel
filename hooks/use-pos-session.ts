@@ -48,6 +48,7 @@ export function usePosSession(sessionId: string | null) {
             const mrpRaw = firestoreNumber(data.mrp, 0)
             const stamped = data.updatedAt as { toMillis?: () => number } | undefined
             const updatedAtMs = stamped?.toMillis?.() ?? d.updateTime?.toMillis?.() ?? 0
+            const productId = typeof data.productId === "string" && data.productId.trim() ? data.productId.trim() : undefined
             return {
               itemDocId: d.id,
               barcode: String(data.barcode ?? d.id),
@@ -57,6 +58,7 @@ export function usePosSession(sessionId: string | null) {
               discountPercent: clampDiscountPercent(firestoreNumber(data.discountPercent, 0)),
               updatedAtMs,
               ...(mrpRaw > 0 ? { mrp: mrpRaw } : {}),
+              ...(productId ? { productId } : {}),
             } satisfies EditableLiveItem
           })
           .sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0) || a.name.localeCompare(b.name))

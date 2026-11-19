@@ -1,12 +1,12 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { findCachedProductByBarcode, normalizeScannedBarcode, type BarcodeProductRef } from "@/lib/stock"
+import { barcodesLooseMatch, findCachedProductByBarcode, normalizeScannedBarcode, type BarcodeProductRef } from "@/lib/stock"
 import { clampDiscountPercent, lineItemAmount, mrpLineSaved, billingLineFromCatalog } from "@/lib/billing/line-discount"
 import type { EditableLiveItem } from "@/components/live-billing/live-bill-items-editor"
 import type { LiveBillingLineItem } from "@/lib/features/live_billing_admin/services/live_billing_admin_service"
 import { idbDelete, idbGet, idbPut, STORE_KV } from "./idb"
-import { lookupProductFromIdb } from "./product-cache"
+import { cachedToBarcodeRef, loadProductCache, lookupProductFromIdb } from "./product-cache"
 
 function cartKey(sessionId: string) {
   return `offline-cart:${sessionId}`
@@ -20,6 +20,7 @@ function toLineItems(items: EditableLiveItem[]): LiveBillingLineItem[] {
     quantity: item.quantity,
     discountPercent: item.discountPercent,
     ...(item.mrp && item.mrp > 0 ? { mrp: item.mrp } : {}),
+    ...(item.productId ? { productId: item.productId } : {}),
   }))
 }
 
@@ -62,29 +63,63 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
     }
   }, [active, items, loading, sessionId])
 
-  const previewProduct = useCallback(async (barcode: string, productCache: BarcodeProductRef[]) => {
+  const previewProducts = useCallback(async (barcode: string, productCache: BarcodeProductRef[]) => {
     const cleaned = normalizeScannedBarcode(barcode)
-    let product = findCachedProductByBarcode(productCache, cleaned)
-    if (!product) {
-      product = await lookupProductFromIdb(cleaned)
+    const matches: BarcodeProductRef[] = []
+    if (productCache?.length) {
+      for (const p of productCache) {
+        if (
+          barcodesLooseMatch(p.barcode ?? "", cleaned) ||
+          barcodesLooseMatch(p.id, cleaned) ||
+          (p.barcodeKeys ?? []).some((k) => barcodesLooseMatch(k, cleaned))
+        ) {
+          matches.push(p)
+        }
+      }
     }
-    if (!product) {
+    if (matches.length === 0) {
+      const rows = await loadProductCache().catch(() => [])
+      for (const r of rows) {
+        if (
+          barcodesLooseMatch(r.barcode ?? "", cleaned) ||
+          barcodesLooseMatch(r.id, cleaned) ||
+          (r.barcodeKeys ?? []).some((k) => barcodesLooseMatch(k, cleaned))
+        ) {
+          matches.push(cachedToBarcodeRef(r))
+        }
+      }
+    }
+    if (matches.length === 0) {
       throw new Error(`Product not found for barcode: ${cleaned || barcode.trim()}`)
     }
-    const billed = billingLineFromCatalog({
-      price: product.price,
-      mrp: product.mrp,
-      discountPercent: product.discountPercent,
+    const fullRows = await loadProductCache().catch(() => [])
+    const fullMap = new Map(fullRows.map((r) => [r.id, r]))
+
+    return matches.map((product) => {
+      const full = fullMap.get(product.id)
+      const billed = billingLineFromCatalog({
+        price: product.price,
+        mrp: product.mrp,
+        discountPercent: product.discountPercent,
+      })
+      return {
+        productId: product.id,
+        barcode: normalizeScannedBarcode(product.barcode ?? "") || product.id,
+        name: product.name,
+        price: billed.price,
+        quantity: 1,
+        discountPercent: billed.discountPercent,
+        ...(billed.mrp ? { mrp: billed.mrp } : {}),
+        stock: full?.stock ?? 0,
+        unit: full?.unit || "pcs",
+      }
     })
-    return {
-      barcode: normalizeScannedBarcode(product.barcode ?? "") || product.id,
-      name: product.name,
-      price: billed.price,
-      quantity: 1,
-      discountPercent: billed.discountPercent,
-      ...(billed.mrp ? { mrp: billed.mrp } : {}),
-    } satisfies LiveBillingLineItem
   }, [])
+
+  const previewProduct = useCallback(async (barcode: string, productCache: BarcodeProductRef[]) => {
+    const all = await previewProducts(barcode, productCache)
+    return all[0] satisfies LiveBillingLineItem
+  }, [previewProducts])
 
   const commitPending = useCallback(async (input: {
     barcode: string
@@ -93,6 +128,7 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
     quantity: number
     discountPercent?: number
     mrp?: number
+    productId?: string
   }) => {
     const resolvedBarcode = normalizeScannedBarcode(input.barcode) || input.barcode.trim()
     const name = input.name.trim()
@@ -105,7 +141,10 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
     let nextQty = addQty
     setItems((prev) => {
       const now = Date.now()
-      const existing = prev.find((row) => row.barcode === resolvedBarcode || row.itemDocId === resolvedBarcode)
+      const existing = prev.find((row) =>
+        (row.barcode === resolvedBarcode || row.itemDocId === resolvedBarcode) &&
+        (input.productId ? row.productId === input.productId : (mrp ? row.mrp === mrp : true))
+      )
       if (existing) {
         nextQty = existing.quantity + addQty
         const current = {
@@ -116,11 +155,13 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
           discountPercent,
           updatedAtMs: now,
           ...(mrp ? { mrp } : {}),
+          ...(input.productId ? { productId: input.productId } : {}),
         }
         return [current, ...prev.filter((row) => row.itemDocId !== existing.itemDocId)]
       }
+      const itemDocId = `${resolvedBarcode}_${mrp ? `mrp_${mrp}` : (input.productId || "1")}`.replace(/[.\s/\\]/g, "_")
       const line: EditableLiveItem = {
-        itemDocId: resolvedBarcode.replace(/[/\\]/g, "_"),
+        itemDocId,
         barcode: resolvedBarcode,
         name,
         price,
@@ -128,6 +169,7 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
         discountPercent,
         updatedAtMs: now,
         ...(mrp ? { mrp } : {}),
+        ...(input.productId ? { productId: input.productId } : {}),
       }
       return [line, ...prev]
     })
@@ -138,6 +180,7 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
       quantity: nextQty,
       discountPercent,
       ...(mrp ? { mrp } : {}),
+      ...(input.productId ? { productId: input.productId } : {}),
     } satisfies LiveBillingLineItem
   }, [])
 
@@ -273,6 +316,7 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
     totals,
     lineItems: toLineItems(items),
     previewProduct,
+    previewProducts,
     commitPending,
     scanProduct,
     addManual,

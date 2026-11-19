@@ -173,19 +173,41 @@ export class InventoryBatchService {
     return ref.id
   }
 
-  async getProductByBarcode(barcode: string): Promise<ProductModel | null> {
+  async getProductByBarcode(barcode: string, mrp?: number): Promise<ProductModel | null> {
     const q = query(
       collection(this.db, col("products")),
-      where("barcode", "==", barcode.trim()),
-      limit(1)
+      where("barcode", "==", barcode.trim())
     )
     const snap = await getDocs(q)
     if (snap.empty) return null
 
-    const d = snap.docs[0]
-    const data = d.data() as Record<string, unknown>
+    let docSnap = snap.docs[0]
+    if (mrp != null && Number.isFinite(mrp) && mrp > 0) {
+      const targetMrp = mrp
+      const matched = snap.docs.find((d) => {
+        const data = d.data() as Record<string, unknown>
+        const m = Number(data.mrp ?? 0)
+        return Number.isFinite(m) && m === targetMrp
+      })
+      if (!matched) return null
+      docSnap = matched
+    } else if (snap.docs.length > 1) {
+      const withoutMrp = snap.docs.filter((d) => {
+        const m = Number((d.data() as Record<string, unknown>).mrp ?? 0)
+        return !Number.isFinite(m) || m <= 0
+      })
+      if (withoutMrp.length === 1) {
+        docSnap = withoutMrp[0]!
+      } else if (withoutMrp.length === 0) {
+        return null
+      } else {
+        docSnap = withoutMrp[0]!
+      }
+    }
+
+    const data = docSnap.data() as Record<string, unknown>
     return {
-      id: d.id,
+      id: docSnap.id,
       name: String(data.name ?? ""),
       barcode: String(data.barcode ?? ""),
       price: Number(data.price ?? 0),
@@ -236,7 +258,7 @@ export class InventoryBatchService {
     const hasExpiryBatch = hasExpiryDate && qty > 0
     const hasNoExpiryBatch = noExpiry === true && qty > 0 && !hasExpiryDate
     const hasBatch = hasExpiryBatch || hasNoExpiryBatch
-    const existing = await this.getProductByBarcode(normalizedBarcode)
+    const existing = await this.getProductByBarcode(normalizedBarcode, input.mrp)
 
     const resolvedTotalCost =
       input.totalCost != null && Number.isFinite(input.totalCost) && input.totalCost >= 0
