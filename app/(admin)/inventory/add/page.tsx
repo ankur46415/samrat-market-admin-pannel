@@ -6,7 +6,10 @@ import Link from "next/link"
 import { ArrowLeft, ImagePlus, Package, Layers, X } from "lucide-react"
 import { useProducts, useCategories } from "@/hooks/use-firestore"
 import { useDropdownRegistryNames } from "@/hooks/use-dropdown-registry-names"
-import { lookupProductByScanCode } from "@/lib/features/inventory/services/product_lookup_service"
+import {
+  hasLiveProductWithBarcode,
+  lookupProductByScanCode,
+} from "@/lib/features/inventory/services/product_lookup_service"
 import { BarcodeScannerInput } from "@/components/inventory/barcode-scanner-input"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -205,6 +208,7 @@ export default function AddProductPage() {
     try {
       const formMrp = formData.mrp.trim() ? parseFloat(formData.mrp) : undefined
       const existing = await lookupProductByScanCode(formData.barcode.trim(), formMrp)
+      const barcodeAlreadyLive = await hasLiveProductWithBarcode(formData.barcode.trim())
       const pendingDraft = existing ? null : await getDraftByBarcode(formData.barcode, formMrp)
       if (pendingDraft) {
         toast.error("This barcode with the same MRP is already pending in Draft Entries")
@@ -242,16 +246,15 @@ export default function AddProductPage() {
       let productId: string
       let savedToLiveCatalog = false
       if (existing) {
+        // Same barcode + same MRP — add stock/batch on existing live product.
         productId = await addProduct(productPayload)
         savedToLiveCatalog = true
-      } else if (
-        formMrp != null &&
-        Number.isFinite(formMrp) &&
-        formMrp > 0
-      ) {
+      } else if (barcodeAlreadyLive) {
+        // Same barcode, different MRP — new live SKU (needed for billing MRP choice).
         productId = await addProduct(productPayload)
         savedToLiveCatalog = true
       } else {
+        // New barcode — draft audit as before.
         productId = await addDraftProduct(productPayload)
       }
 

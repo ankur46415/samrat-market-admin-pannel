@@ -11,7 +11,7 @@ import { db } from "@/lib/firebase"
 import { col } from "@/lib/account-mode"
 import { productFromData } from "@/lib/inventory/product-from-doc"
 import type { Product } from "@/lib/types"
-import { normalizeScannedBarcode } from "@/lib/stock"
+import { barcodeQueryValues, normalizeScannedBarcode } from "@/lib/stock"
 import {
   cachedToProduct,
   loadProductCache,
@@ -125,4 +125,43 @@ export async function lookupProductByScanCode(code: string, mrp?: number): Promi
     unit: "pcs",
     category: "",
   })
+}
+
+/** True if any live catalog row already uses this barcode (any MRP). */
+export async function hasLiveProductWithBarcode(code: string): Promise<boolean> {
+  const trimmed = code.trim()
+  if (!trimmed) return false
+  const normalized = normalizeScannedBarcode(trimmed) || trimmed
+
+  try {
+    const seen = new Set<string>()
+    for (const value of barcodeQueryValues(normalized)) {
+      const snap = await getDocs(
+        query(collection(db, col("products")), where("barcode", "==", value))
+      )
+      for (const d of snap.docs) {
+        if (!seen.has(d.id)) {
+          seen.add(d.id)
+          return true
+        }
+      }
+    }
+
+    if (/^[a-zA-Z0-9]{10,28}$/.test(trimmed)) {
+      const byId = await getDoc(doc(db, col("products"), trimmed))
+      if (byId.exists()) return true
+    }
+  } catch (err) {
+    console.warn("hasLiveProductWithBarcode: Firestore failed, trying cache", err)
+  }
+
+  const rows = await loadProductCache()
+  const cleaned = normalized
+  return rows.some(
+    (row) =>
+      row.barcode === trimmed ||
+      row.barcode === cleaned ||
+      row.id === trimmed ||
+      row.id === cleaned
+  )
 }
