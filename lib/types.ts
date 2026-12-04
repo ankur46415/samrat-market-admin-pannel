@@ -137,6 +137,15 @@ export interface SaleItem {
   total: number
   mrp?: number
   discountPercent?: number
+  /** Set on loose-item lines. Quantity is kilograms and price is the rate per kg used on this bill. */
+  isLoose?: boolean
+  barcode?: string
+  weightGrams?: number
+  weightKg?: number
+  ratePerKg?: number
+  gstPercent?: number
+  unit?: string
+  looseLineKey?: string
 }
 
 export interface Sale {

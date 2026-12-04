@@ -7,6 +7,27 @@ import type { Sale, SaleItem } from "@/lib/types"
 import { adjustProductStockByBarcode } from "./stock-adjust"
 
 export function normalizeSaleItem(item: SaleItem): SaleItem {
+  if (item.isLoose) {
+    const quantity = Math.round(Math.max(0, Number(item.weightKg ?? item.quantity) || 0) * 1000) / 1000
+    const price = Math.round(Math.max(0, Number(item.ratePerKg ?? item.price) || 0) * 100) / 100
+    const total = Math.round((Number(item.total) || quantity * price) * 100) / 100
+    return {
+      productId: String(item.productId ?? "").trim(),
+      productName: String(item.productName ?? "").trim() || "Item",
+      quantity,
+      price,
+      total,
+      isLoose: true,
+      ...(item.barcode ? { barcode: item.barcode } : {}),
+      ...(item.weightGrams != null ? { weightGrams: item.weightGrams } : {}),
+      ...(item.weightKg != null ? { weightKg: item.weightKg } : {}),
+      ...(item.ratePerKg != null ? { ratePerKg: item.ratePerKg } : {}),
+      ...(item.gstPercent != null ? { gstPercent: item.gstPercent } : {}),
+      ...(item.unit ? { unit: item.unit } : { unit: "kg" }),
+      ...(item.looseLineKey ? { looseLineKey: item.looseLineKey } : {}),
+      ...(item.discountPercent ? { discountPercent: item.discountPercent } : {}),
+    }
+  }
   const quantity = Math.max(0, Math.floor(Number(item.quantity) || 0))
   const price = Math.max(0, Number(item.price) || 0)
   const discountPercent = Number(item.discountPercent) || 0
@@ -38,6 +59,7 @@ export function totalsFromItems(items: SaleItem[]) {
 }
 
 function stockKey(item: SaleItem): string | null {
+  if (item.isLoose) return null
   const id = String(item.productId ?? "").trim()
   if (!id || id.startsWith("OTHER-")) return null
   return id

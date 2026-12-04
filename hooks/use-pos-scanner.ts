@@ -6,6 +6,8 @@ import { normalizeScannedBarcode, type BarcodeProductRef } from "@/lib/stock"
 import { lookupProductForBilling, lookupProductsForBilling } from "@/lib/features/live_billing_admin/services/live_billing_admin_service"
 import { DRAFT_BILLING_BLOCKED_MESSAGE } from "@/lib/features/inventory/services/draft_product_service"
 import { playScanFound, playScanNotFound } from "@/lib/pos-scan-sounds"
+import type { LooseProduct } from "@/lib/features/loose-items/models"
+import { findLooseProductByBarcode } from "@/lib/features/loose-items/service"
 
 export type PosScanResult = {
   name: string
@@ -61,8 +63,9 @@ export function usePosScanner({
     barcode: string
     candidates: PosScanResult[]
   } | null>(null)
+  const [looseMatch, setLooseMatch] = useState<LooseProduct | null>(null)
 
-  lockedRef.current = locked || Boolean(multipleMatches)
+  lockedRef.current = locked || Boolean(multipleMatches) || Boolean(looseMatch)
 
   const clearScanInput = useCallback(() => {
     setScanFieldValue("")
@@ -71,6 +74,13 @@ export function usePosScanner({
 
   const clearMultipleMatches = useCallback(() => {
     setMultipleMatches(null)
+    lockedRef.current = false
+    setStatusTone("idle")
+    setStatusMessage("Ready to scan")
+  }, [])
+
+  const clearLooseMatch = useCallback(() => {
+    setLooseMatch(null)
     lockedRef.current = false
     setStatusTone("idle")
     setStatusMessage("Ready to scan")
@@ -210,8 +220,29 @@ export function usePosScanner({
                 ? `✗ Barcode not in inventory: ${barcode}`
                 : `✗ ${msg}`
           )
-          playScanNotFound()
           if (notFound) {
+            const loose = await findLooseProductByBarcode(barcode).catch(() => null)
+            if (loose?.status === "active") {
+              setLooseMatch(loose)
+              setLastFailedBarcode(null)
+              setNotFoundBarcode(null)
+              setStatusTone("success")
+              setStatusMessage(`${loose.name} — enter weight`)
+              playScanFound()
+              lockedRef.current = true
+              holdAfterFind = true
+              queueRef.current = []
+              break
+            }
+            if (loose) {
+              toast.error(`${loose.name} is inactive`)
+              setStatusMessage(`${loose.name} is inactive`)
+              playScanNotFound()
+              holdAfterMiss = true
+              queueRef.current = []
+              break
+            }
+            playScanNotFound()
             setNotFoundBarcode(barcode)
             setNotFoundKey((k) => k + 1)
             lockedRef.current = true
@@ -219,6 +250,7 @@ export function usePosScanner({
             queueRef.current = []
             break
           }
+          playScanNotFound()
           toast.error(draftBlocked ? DRAFT_BILLING_BLOCKED_MESSAGE : msg)
         }
       }
@@ -267,6 +299,7 @@ export function usePosScanner({
     setLastScan(null)
     setLastFailedBarcode(null)
     setNotFoundBarcode(null)
+    setLooseMatch(null)
     focusInput()
   }, [clearScanInput, focusInput])
 
@@ -317,6 +350,8 @@ export function usePosScanner({
     flashKey,
     multipleMatches,
     clearMultipleMatches,
+    looseMatch,
+    clearLooseMatch,
     selectMrpCandidate,
     clearLastScan: () => {
       setLastScan(null)

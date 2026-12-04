@@ -60,6 +60,7 @@ import { cn } from "@/lib/utils"
 import {
   cancelLiveBillingSession,
   clearAdminScanSessionStorage,
+  commitLooseItemToSession,
   commitScannedItemToSession,
   completeLiveBillingSession,
   forceNewScannerBillingSession,
@@ -82,6 +83,8 @@ import { PosLineDiscountCell } from "@/components/live-billing/pos-line-discount
 import { PosManualItemDialog } from "@/components/live-billing/pos-manual-item-dialog"
 import { PosNotFoundDialog } from "@/components/live-billing/pos-not-found-dialog"
 import { CameraBarcodeScannerDialog } from "@/components/inventory/camera-barcode-scanner-dialog"
+import { LooseWeightEntryDialog } from "@/components/loose-items/loose-weight-dialog"
+import type { LooseBillingLine } from "@/lib/features/loose-items/models"
 import {
   discountedUnitPrice,
   lineItemAmount,
@@ -104,11 +107,37 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 function formatCurrency(amount: number) {
+  const rounded = Math.round((Number(amount) || 0) * 100) / 100
+  const whole = Math.abs(rounded - Math.round(rounded)) < 0.001
   return new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency: "INR",
-    maximumFractionDigits: 0,
-  }).format(amount)
+    minimumFractionDigits: whole ? 0 : 2,
+    maximumFractionDigits: whole ? 0 : 2,
+  }).format(rounded)
+}
+
+function looseLineAmount(item: {
+  isLoose?: boolean
+  amount?: number
+  price: number
+  quantity: number
+  weightKg?: number
+  ratePerKg?: number
+  discountPercent?: number
+}) {
+  if (!item.isLoose) return lineItemAmount(item.quantity, item.price, item.discountPercent)
+  const unchanged =
+    item.amount != null && item.price === item.ratePerKg && item.quantity === item.weightKg
+  const base = unchanged ? item.amount! : Math.round(item.quantity * item.price * 100) / 100
+  const disc = Math.min(100, Math.max(0, item.discountPercent ?? 0))
+  return Math.round(base * (1 - disc / 100) * 100) / 100
+}
+
+function looseWeightLabel(item: { weightGrams?: number; quantity: number }) {
+  const grams = item.weightGrams && item.weightGrams > 0 ? item.weightGrams : Math.round(item.quantity * 1000)
+  if (grams >= 1000 && Math.abs(grams % 1000) < 0.001) return `${grams / 1000} kg`
+  return `${grams} g`
 }
 
 function formatChangeAmount(amount: number) {
@@ -323,8 +352,8 @@ export function PosTerminal({
   const displayItems = useMemo(() => {
     return [...items].sort((a, b) => {
       if (lastAddedBarcode) {
-        const aLast = a.barcode === lastAddedBarcode
-        const bLast = b.barcode === lastAddedBarcode
+        const aLast = a.looseLineKey === lastAddedBarcode || a.barcode === lastAddedBarcode
+        const bLast = b.looseLineKey === lastAddedBarcode || b.barcode === lastAddedBarcode
         if (aLast !== bLast) return aLast ? -1 : 1
       }
       return (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0)
@@ -365,6 +394,7 @@ export function PosTerminal({
     pendingEditing ||
     scanLocked ||
     Boolean(scanner.multipleMatches) ||
+    Boolean(scanner.looseMatch) ||
     view !== "billing" ||
     itemsLoading ||
     booting
@@ -537,15 +567,16 @@ export function PosTerminal({
         const match = cachedProducts.find(
           (p) => p.id === i.barcode || (p.barcode && p.barcode === i.barcode)
         )
+        const loose = Boolean(i.isLoose)
         return {
-          name: i.name,
-          quantity: i.quantity,
-          price: discountedUnitPrice(i.price, i.discountPercent),
-          basePrice: i.price,
+          name: loose ? `${i.name} (${looseWeightLabel(i)})` : i.name,
+          quantity: loose ? (i.weightKg ?? i.quantity) : i.quantity,
+          price: loose ? (i.ratePerKg ?? i.price) : discountedUnitPrice(i.price, i.discountPercent),
+          basePrice: loose ? (i.ratePerKg ?? i.price) : i.price,
           discountPercent: i.discountPercent,
-          mrp: i.mrp,
-          unit: match?.unit,
-          total: lineItemAmount(i.quantity, i.price, i.discountPercent),
+          mrp: loose ? undefined : i.mrp,
+          unit: loose ? "kg" : match?.unit,
+          total: looseLineAmount(i),
           barcode: i.barcode,
         }
       }),
@@ -1010,9 +1041,24 @@ export function PosTerminal({
     [editingItemId, focusScanInput, isActive, localCart, offlineMode, sessionId]
   )
 
+  const addLooseWeight = useCallback(
+    async (line: LooseBillingLine) => {
+      if (!sessionId) throw new Error("Billing session is not ready")
+      if (offlineMode) await localCart.commitLooseLine(line)
+      else await commitLooseItemToSession(sessionId, line)
+      setLastAddedBarcode(line.lineKey)
+      setSelectedIndex(0)
+      toast.success(
+        `${line.productName} added · ${looseWeightLabel({ weightGrams: line.weightGrams, quantity: line.weightKg })} · ${formatCurrency(line.amount)}`
+      )
+      scanner.clearLooseMatch()
+    },
+    [localCart, offlineMode, scanner, sessionId]
+  )
+
   const handleQtyChange = useCallback(
     async (item: EditableLiveItem, delta: number) => {
-      if (!sessionId || !isActive) return
+      if (!sessionId || !isActive || item.isLoose) return
       const nextQty = item.quantity + delta
       if (nextQty <= 0) {
         if (!window.confirm(`Remove "${item.name}" from bill?`)) return
@@ -1153,6 +1199,19 @@ export function PosTerminal({
         quantity: item.quantity,
         discountPercent: item.discountPercent,
         ...(mrp ? { mrp } : {}),
+        ...(item.isLoose
+          ? {
+              isLoose: true,
+              ...(item.looseProductId ? { looseProductId: item.looseProductId } : {}),
+              ...(item.looseLineKey ? { looseLineKey: item.looseLineKey } : {}),
+              ...(item.weightGrams != null ? { weightGrams: item.weightGrams } : {}),
+              ...(item.weightKg != null ? { weightKg: item.weightKg } : {}),
+              ...(item.unit ? { unit: item.unit } : { unit: "kg" }),
+              ...(item.ratePerKg != null ? { ratePerKg: item.ratePerKg } : {}),
+              ...(item.gstPercent != null ? { gstPercent: item.gstPercent } : {}),
+              ...(item.amount != null ? { amount: item.amount } : {}),
+            }
+          : {}),
       }
     })
 
@@ -1696,8 +1755,8 @@ export function PosTerminal({
                       const value = e.currentTarget.value.trim()
                       if (value) scanner.submitScan(value)
                     }}
-                    readOnly={scanner.isProcessing || scanLocked}
-                    disabled={!isActive || scanLocked}
+                    readOnly={scanner.isProcessing || scanLocked || Boolean(scanner.looseMatch)}
+                    disabled={!isActive || scanLocked || Boolean(scanner.looseMatch)}
                     autoComplete="off"
                     autoCorrect="off"
                     autoCapitalize="off"
@@ -1919,7 +1978,9 @@ export function PosTerminal({
                 </thead>
                 <tbody>
                   {displayItems.map((item, idx) => {
-                    const isLast = Boolean(lastAddedBarcode) && item.barcode === lastAddedBarcode
+                    const isLast =
+                      Boolean(lastAddedBarcode) &&
+                      (item.looseLineKey === lastAddedBarcode || item.barcode === lastAddedBarcode)
                     const isSelected = idx === selectedIndex
                     const isEditing = editingItemId === item.itemDocId
                     const isUpdating = updatingItemId === item.itemDocId
@@ -1946,6 +2007,11 @@ export function PosTerminal({
                             ) : null}
                           </p>
                           <p className="mt-0.5 font-mono text-xs text-muted-foreground">{item.barcode}</p>
+                          {item.isLoose ? (
+                            <p className="mt-1 text-xs font-semibold text-foreground">
+                              {looseWeightLabel(item)} · {formatCurrency(item.ratePerKg ?? item.price)}/kg
+                            </p>
+                          ) : null}
                           {item.mrp &&
                           item.mrp > discountedUnitPrice(item.price, item.discountPercent) ? (
                             <p className="mt-1 text-[11px] font-semibold text-primary">
@@ -1959,7 +2025,9 @@ export function PosTerminal({
                           ) : null}
                         </td>
                         <td className="py-3 text-right">
-                          {isEditing ? (
+                          {item.isLoose ? (
+                            <span className="text-sm font-semibold tabular-nums text-primary">{looseWeightLabel(item)}</span>
+                          ) : isEditing ? (
                             <div className="inline-flex items-center gap-1">
                               <Button
                                 type="button"
@@ -2040,7 +2108,7 @@ export function PosTerminal({
                           )}
                         </td>
                         <td className="py-3 text-right font-semibold tabular-nums text-foreground">
-                          {formatCurrency(lineItemAmount(item.quantity, item.price, item.discountPercent))}
+                          {formatCurrency(looseLineAmount(item))}
                         </td>
                         {isActive ? (
                           <td className="py-3 text-right">
@@ -2216,7 +2284,9 @@ export function PosTerminal({
                   <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Last added</p>
                   <p className="mt-1 font-semibold leading-snug text-foreground">{currentItem.name}</p>
                   <p className="mt-1 text-sm tabular-nums text-muted-foreground">
-                    Qty {currentItem.quantity} · {formatCurrency(lineItemAmount(currentItem.quantity, currentItem.price, currentItem.discountPercent))}
+                    {currentItem.isLoose
+                      ? `${looseWeightLabel(currentItem)} · ${formatCurrency(currentItem.ratePerKg ?? currentItem.price)}/kg · ${formatCurrency(looseLineAmount(currentItem))}`
+                      : `Qty ${currentItem.quantity} · ${formatCurrency(lineItemAmount(currentItem.quantity, currentItem.price, currentItem.discountPercent))}`}
                   </p>
                 </div>
               ) : (
@@ -2328,6 +2398,18 @@ export function PosTerminal({
         }}
       />
 
+      <LooseWeightEntryDialog
+        product={scanner.looseMatch}
+        open={Boolean(scanner.looseMatch)}
+        onOpenChange={(open) => {
+          if (!open) {
+            scanner.clearLooseMatch()
+            focusScanInput()
+          }
+        }}
+        onAdd={addLooseWeight}
+      />
+
       <PosNotFoundDialog
         open={Boolean(notFoundAlert)}
         barcode={notFoundAlert}
@@ -2345,7 +2427,7 @@ export function PosTerminal({
         title="Scan products for bill"
         toastOnScan={false}
         onScan={(code) => {
-          if (scanLocked || scanner.multipleMatches) {
+          if (scanLocked || scanner.multipleMatches || scanner.looseMatch) {
             playScanLocked()
             toast.warning("Add or Remove this item before scanning the next")
             setCameraScanOpen(false)

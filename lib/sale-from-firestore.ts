@@ -38,6 +38,14 @@ function mapSaleItems(raw: unknown): SaleItem[] {
   return raw.map((it: Record<string, unknown>) => {
     const mrpRaw = firestoreNumber(it.mrp, 0)
     const discountRaw = firestoreNumber(it.discountPercent, 0)
+    const isLoose = it.isLoose === true
+    const weightGrams = firestoreNumber(it.weightGrams, 0)
+    const weightKg = firestoreNumber(it.weightKg, 0)
+    const ratePerKg = firestoreNumber(it.ratePerKg, 0)
+    const gstPercent = firestoreNumber(it.gstPercent, NaN)
+    const barcode = typeof it.barcode === "string" ? it.barcode.trim() : ""
+    const looseLineKey = typeof it.looseLineKey === "string" ? it.looseLineKey.trim() : ""
+    const unit = typeof it.unit === "string" ? it.unit.trim() : ""
     return {
       productId: String(it.productId ?? ""),
       productName: String(it.productName ?? ""),
@@ -46,6 +54,18 @@ function mapSaleItems(raw: unknown): SaleItem[] {
       total: firestoreNumber(it.total, 0),
       ...(mrpRaw > 0 ? { mrp: mrpRaw } : {}),
       ...(discountRaw > 0 ? { discountPercent: discountRaw } : {}),
+      ...(isLoose
+        ? {
+            isLoose: true,
+            ...(barcode ? { barcode } : {}),
+            ...(weightGrams > 0 ? { weightGrams } : {}),
+            ...(weightKg > 0 ? { weightKg } : {}),
+            ...(ratePerKg > 0 ? { ratePerKg } : {}),
+            ...(Number.isFinite(gstPercent) ? { gstPercent } : {}),
+            ...(unit ? { unit } : { unit: "kg" }),
+            ...(looseLineKey ? { looseLineKey } : {}),
+          }
+        : {}),
     }
   })
 }

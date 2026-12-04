@@ -31,6 +31,15 @@ export type EditableLiveItem = {
   mrp?: number
   productId?: string
   updatedAtMs?: number
+  isLoose?: boolean
+  looseProductId?: string
+  looseLineKey?: string
+  weightGrams?: number
+  weightKg?: number
+  unit?: string
+  ratePerKg?: number
+  gstPercent?: number
+  amount?: number
 }
 
 function formatCurrency(amount: number) {

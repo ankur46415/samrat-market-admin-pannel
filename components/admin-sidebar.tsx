@@ -22,6 +22,7 @@ import {
   Inbox,
   IndianRupee,
   MessageSquare,
+  Scale,
 } from "lucide-react"
 import Image from "next/image"
 import {
@@ -82,6 +83,11 @@ const mainNavItems = [
       { title: "New Category", url: "/inventory/categories?new=1" },
       { title: "Low Stock", url: "/inventory/low-stock" },
     ],
+  },
+  {
+    title: "Loose Items",
+    url: "/loose-items",
+    icon: Scale,
   },
   {
     title: "Manage Dropdown",

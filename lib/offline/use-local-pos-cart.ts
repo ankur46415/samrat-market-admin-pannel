@@ -7,6 +7,8 @@ import type { EditableLiveItem } from "@/components/live-billing/live-bill-items
 import type { LiveBillingLineItem } from "@/lib/features/live_billing_admin/services/live_billing_admin_service"
 import { idbDelete, idbGet, idbPut, STORE_KV } from "./idb"
 import { cachedToBarcodeRef, loadProductCache, lookupProductFromIdb } from "./product-cache"
+import { roundKg, roundMoney } from "@/lib/features/loose-items/calculations"
+import type { LooseBillingLine } from "@/lib/features/loose-items/models"
 
 function cartKey(sessionId: string) {
   return `offline-cart:${sessionId}`
@@ -21,6 +23,19 @@ function toLineItems(items: EditableLiveItem[]): LiveBillingLineItem[] {
     discountPercent: item.discountPercent,
     ...(item.mrp && item.mrp > 0 ? { mrp: item.mrp } : {}),
     ...(item.productId ? { productId: item.productId } : {}),
+    ...(item.isLoose
+      ? {
+          isLoose: true,
+          ...(item.looseProductId ? { looseProductId: item.looseProductId } : {}),
+          ...(item.looseLineKey ? { looseLineKey: item.looseLineKey } : {}),
+          ...(item.weightGrams != null ? { weightGrams: item.weightGrams } : {}),
+          ...(item.weightKg != null ? { weightKg: item.weightKg } : {}),
+          ...(item.unit ? { unit: item.unit } : { unit: "kg" }),
+          ...(item.ratePerKg != null ? { ratePerKg: item.ratePerKg } : {}),
+          ...(item.gstPercent != null ? { gstPercent: item.gstPercent } : {}),
+          ...(item.amount != null ? { amount: item.amount } : {}),
+        }
+      : {}),
   }))
 }
 
@@ -261,12 +276,53 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
     } satisfies LiveBillingLineItem
   }, [])
 
+  const commitLooseLine = useCallback(async (line: LooseBillingLine) => {
+    const itemDocId = `loose_${line.lineKey}`.replace(/[/\\\s]/g, "_")
+    const entry: EditableLiveItem = {
+      itemDocId,
+      barcode: line.barcode,
+      name: line.productName,
+      price: line.ratePerKg,
+      quantity: line.weightKg,
+      discountPercent: 0,
+      updatedAtMs: Date.now(),
+      isLoose: true,
+      looseProductId: line.productId,
+      looseLineKey: line.lineKey,
+      weightGrams: line.weightGrams,
+      weightKg: line.weightKg,
+      unit: line.unit,
+      ratePerKg: line.ratePerKg,
+      gstPercent: line.gstPercent,
+      amount: line.amount,
+    }
+    setItems((prev) => [entry, ...prev])
+    return {
+      barcode: line.barcode,
+      name: line.productName,
+      price: line.ratePerKg,
+      quantity: line.weightKg,
+      discountPercent: 0,
+      isLoose: true,
+      looseProductId: line.productId,
+      looseLineKey: line.lineKey,
+      weightGrams: line.weightGrams,
+      weightKg: line.weightKg,
+      unit: line.unit,
+      ratePerKg: line.ratePerKg,
+      gstPercent: line.gstPercent,
+      amount: line.amount,
+    } satisfies LiveBillingLineItem
+  }, [])
+
   const removeItem = useCallback(async (itemDocId: string) => {
     setItems((prev) => prev.filter((row) => row.itemDocId !== itemDocId))
   }, [])
 
   const updateQuantity = useCallback(async (itemDocId: string, quantity: number) => {
-    const nextQty = Math.floor(quantity)
+    const nextQty = itemDocId.startsWith("loose_")
+      ? Math.round(quantity * 1000) / 1000
+      : Math.floor(quantity)
     if (nextQty <= 0) {
       setItems((prev) => prev.filter((row) => row.itemDocId !== itemDocId))
       return
@@ -294,14 +350,26 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
 
   const totals = useMemo(() => {
     const lines = items.length
-    const qty = items.reduce((sum, i) => sum + i.quantity, 0)
-    const total = items.reduce(
-      (sum, i) => sum + lineItemAmount(i.quantity, i.price, i.discountPercent),
-      0
-    )
-    const discountSaved = items.reduce(
-      (sum, i) => sum + i.quantity * i.price - lineItemAmount(i.quantity, i.price, i.discountPercent),
-      0
+    const qty = roundKg(items.reduce((sum, i) => sum + i.quantity, 0))
+    const itemTotal = (i: EditableLiveItem) => {
+      if (i.isLoose) {
+        const base =
+          i.amount != null && i.price === i.ratePerKg && i.quantity === i.weightKg
+            ? i.amount
+            : roundMoney(i.quantity * i.price)
+        return roundMoney(base * (1 - clampDiscountPercent(i.discountPercent) / 100))
+      }
+      return lineItemAmount(i.quantity, i.price, i.discountPercent)
+    }
+    const itemBase = (i: EditableLiveItem) =>
+      i.isLoose
+        ? i.amount != null && i.price === i.ratePerKg && i.quantity === i.weightKg
+          ? i.amount
+          : roundMoney(i.quantity * i.price)
+        : i.quantity * i.price
+    const total = roundMoney(items.reduce((sum, i) => sum + itemTotal(i), 0))
+    const discountSaved = roundMoney(
+      items.reduce((sum, i) => sum + (itemBase(i) - itemTotal(i)), 0)
     )
     const mrpSaved = items.reduce(
       (sum, i) => sum + mrpLineSaved(i.quantity, i.mrp ?? 0, i.price, i.discountPercent),
@@ -318,6 +386,7 @@ export function useLocalPosCart(active: boolean, sessionId: string | null) {
     previewProduct,
     previewProducts,
     commitPending,
+    commitLooseLine,
     scanProduct,
     addManual,
     removeItem,

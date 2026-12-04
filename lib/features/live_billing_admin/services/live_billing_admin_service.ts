@@ -52,6 +52,9 @@ import { applyGlobalDashboardStatsIncrement } from "@/lib/features/dashboard/ser
 import type { DocumentReference } from "firebase/firestore"
 
 import { accountScopedKey, col } from "@/lib/account-mode"
+import { roundMoney } from "@/lib/features/loose-items/calculations"
+import type { LooseBillingLine } from "@/lib/features/loose-items/models"
+import { commitLooseLinesAfterSale } from "@/lib/features/loose-items/service"
 
 export interface LiveBillingSession {
   sessionId: string
@@ -68,6 +71,15 @@ export interface LiveBillingLineItem {
   discountPercent?: number
   mrp?: number
   productId?: string
+  isLoose?: boolean
+  looseProductId?: string
+  looseLineKey?: string
+  weightGrams?: number
+  weightKg?: number
+  unit?: string
+  ratePerKg?: number
+  gstPercent?: number
+  amount?: number
 }
 
 export interface BillingProductCandidate {
@@ -346,32 +358,45 @@ export async function writeSaleFromLineItems(input: {
         generateOnlineBillNo(input.sessionId)
     )
 
-    const subtotal = input.lineItems.reduce(
-      (sum, item) =>
-        sum + item.price * item.quantity,
-      0
+    const looseBaseAmount = (item: LiveBillingLineItem) =>
+      item.amount != null && item.price === item.ratePerKg && item.quantity === item.weightKg
+        ? item.amount
+        : roundMoney(item.price * item.quantity)
+
+    const lineTotalForItem = (item: LiveBillingLineItem) => {
+      if (item.isLoose) {
+        return roundMoney(
+          looseBaseAmount(item) * (1 - clampDiscountPercent(item.discountPercent ?? 0) / 100)
+        )
+      }
+      return lineItemAmount(item.quantity, item.price, item.discountPercent ?? 0)
+    }
+
+    const subtotal = roundMoney(
+      input.lineItems.reduce(
+        (sum, item) =>
+          sum + (item.isLoose ? looseBaseAmount(item) : item.price * item.quantity),
+        0
+      )
     )
 
-    const totalDiscount = input.lineItems.reduce(
-      (sum, item) =>
-        sum +
-        lineDiscountSaved(
-          item.quantity,
-          item.price,
-          item.discountPercent ?? 0
-        ),
-      0
+    const totalDiscount = roundMoney(
+      input.lineItems.reduce(
+        (sum, item) =>
+          sum +
+          (item.isLoose
+            ? looseBaseAmount(item) - lineTotalForItem(item)
+            : lineDiscountSaved(
+                item.quantity,
+                item.price,
+                item.discountPercent ?? 0
+              )),
+        0
+      )
     )
 
-    const total = input.lineItems.reduce(
-      (sum, item) =>
-        sum +
-        lineItemAmount(
-          item.quantity,
-          item.price,
-          item.discountPercent ?? 0
-        ),
-      0
+    const total = roundMoney(
+      input.lineItems.reduce((sum, item) => sum + lineTotalForItem(item), 0)
     )
 
     const salePayload: Record<string, unknown> = {
@@ -379,6 +404,28 @@ export async function writeSaleFromLineItems(input: {
       sessionId: input.sessionId,
 
       items: input.lineItems.map((item) => {
+        if (item.isLoose) {
+          const disc = clampDiscountPercent(item.discountPercent ?? 0)
+          const unitRate = roundMoney(item.price * (1 - disc / 100))
+          return {
+            productId: item.looseProductId || item.barcode,
+            productName: item.name,
+            quantity: item.weightKg ?? item.quantity,
+            price: unitRate,
+            total: lineTotalForItem(item),
+            unit: item.unit || "kg",
+            isLoose: true,
+            barcode: item.barcode,
+            ...(item.looseProductId ? { looseProductId: item.looseProductId } : {}),
+            ...(item.looseLineKey ? { looseLineKey: item.looseLineKey } : {}),
+            ...(item.weightGrams != null ? { weightGrams: item.weightGrams } : {}),
+            ...(item.weightKg != null ? { weightKg: item.weightKg } : {}),
+            ...(item.ratePerKg != null ? { ratePerKg: item.ratePerKg } : {}),
+            ...(item.gstPercent != null ? { gstPercent: item.gstPercent } : {}),
+            ...(disc > 0 ? { discountPercent: disc } : {}),
+          }
+        }
+
         const unitPrice = discountedUnitPrice(
           item.price,
           item.discountPercent ?? 0
@@ -474,8 +521,34 @@ export async function writeSaleFromLineItems(input: {
     saleId = saleRef.id
     salesWritten = 1
 
+    const looseLines: LooseBillingLine[] = []
     for (const item of input.lineItems) {
+      if (item.isLoose && item.looseProductId) {
+        const weightKg = item.weightKg ?? item.quantity
+        const weightGrams = item.weightGrams ?? Math.round(weightKg * 1000)
+        looseLines.push({
+          lineKey: item.looseLineKey || `${item.looseProductId}_${weightGrams}_${Date.now().toString(36)}`,
+          productId: item.looseProductId,
+          productName: item.name,
+          barcode: item.barcode,
+          weightGrams,
+          weightKg,
+          unit: "kg",
+          ratePerKg: item.ratePerKg ?? item.price,
+          amount: lineTotalForItem(item),
+          gstPercent: item.gstPercent ?? 0,
+        })
+        continue
+      }
       await deductStockForLineItem(item)
+    }
+
+    if (looseLines.length > 0) {
+      try {
+        await commitLooseLinesAfterSale({ saleId: saleRef.id, lines: looseLines })
+      } catch (looseErr) {
+        console.error("Failed to deduct loose stock after sale:", looseErr)
+      }
     }
   }
 
@@ -794,6 +867,21 @@ export async function completeLiveBillingSession(
     const productId = typeof itemData.productId === "string" && itemData.productId.trim()
       ? itemData.productId.trim()
       : undefined
+    const isLoose = itemData.isLoose === true
+    const looseProductId =
+      typeof itemData.looseProductId === "string" && itemData.looseProductId.trim()
+        ? itemData.looseProductId.trim()
+        : undefined
+    const looseLineKey =
+      typeof itemData.looseLineKey === "string" && itemData.looseLineKey.trim()
+        ? itemData.looseLineKey.trim()
+        : undefined
+    const weightGrams = firestoreNumber(itemData.weightGrams, 0)
+    const weightKg = firestoreNumber(itemData.weightKg, 0)
+    const ratePerKg = firestoreNumber(itemData.ratePerKg, 0)
+    const gstPercent = firestoreNumber(itemData.gstPercent, NaN)
+    const amount = firestoreNumber(itemData.amount, NaN)
+    const unit = typeof itemData.unit === "string" && itemData.unit.trim() ? itemData.unit.trim() : undefined
 
     lineItems.push({
       barcode,
@@ -810,6 +898,19 @@ export async function completeLiveBillingSession(
           }
         : {}),
       ...(productId ? { productId } : {}),
+      ...(isLoose
+        ? {
+            isLoose: true,
+            ...(looseProductId ? { looseProductId } : {}),
+            ...(looseLineKey ? { looseLineKey } : {}),
+            ...(weightGrams > 0 ? { weightGrams } : {}),
+            ...(weightKg > 0 ? { weightKg } : {}),
+            ...(ratePerKg > 0 ? { ratePerKg } : {}),
+            ...(Number.isFinite(gstPercent) ? { gstPercent } : {}),
+            ...(Number.isFinite(amount) ? { amount } : {}),
+            ...(unit ? { unit } : { unit: "kg" }),
+          }
+        : {}),
     })
   }
 
@@ -1543,6 +1644,50 @@ export async function commitScannedItemToSession(
   }
 }
 
+/** Add a weighed loose item to the active live billing session. */
+export async function commitLooseItemToSession(
+  sessionId: string,
+  line: LooseBillingLine
+): Promise<LiveBillingLineItem> {
+  const docId = `loose_${line.lineKey}`.replace(/[/\\\s]/g, "_")
+  const itemRef = doc(db, col("live_sessions"), sessionId, "items", docId)
+  await setDoc(itemRef, {
+    barcode: line.barcode,
+    name: line.productName,
+    price: line.ratePerKg,
+    quantity: line.weightKg,
+    qty: line.weightKg,
+    discountPercent: 0,
+    isLoose: true,
+    looseProductId: line.productId,
+    looseLineKey: line.lineKey,
+    weightGrams: line.weightGrams,
+    weightKg: line.weightKg,
+    unit: line.unit,
+    ratePerKg: line.ratePerKg,
+    gstPercent: line.gstPercent,
+    amount: line.amount,
+    updatedAt: serverTimestamp(),
+  })
+
+  return {
+    barcode: line.barcode,
+    name: line.productName,
+    price: line.ratePerKg,
+    quantity: line.weightKg,
+    discountPercent: 0,
+    isLoose: true,
+    looseProductId: line.productId,
+    looseLineKey: line.lineKey,
+    weightGrams: line.weightGrams,
+    weightKg: line.weightKg,
+    unit: line.unit,
+    ratePerKg: line.ratePerKg,
+    gstPercent: line.gstPercent,
+    amount: line.amount,
+  }
+}
+
 export function toSessionItemDocId(
   barcode: string,
   mrp?: number,
@@ -1673,7 +1818,9 @@ export async function updateSessionItemQuantity(
   itemDocId: string,
   quantity: number
 ): Promise<void> {
-  const nextQty = Math.floor(quantity)
+  const nextQty = itemDocId.startsWith("loose_")
+    ? Math.round(quantity * 1000) / 1000
+    : Math.floor(quantity)
 
   if (nextQty <= 0) {
     await removeItemFromSession(
