@@ -113,6 +113,11 @@ function draftBillTotal(product: Product): number {
   return defaultLineBillTotal(product.stock, draftUnitCost(product))
 }
 
+/** Stock × sell price: what the shown drafts are worth if every unit sells at its sell price. */
+function draftSellTotal(product: Product): number {
+  return defaultLineBillTotal(product.stock, product.price ?? 0)
+}
+
 export default function DraftEntriesPage() {
   const hydrated = useClientHydrated()
   const { user } = useSessionUser()
@@ -186,6 +191,13 @@ export default function DraftEntriesPage() {
     () => filteredDrafts.reduce((sum, p) => sum + draftBillTotal(p), 0),
     [filteredDrafts]
   )
+
+  const totalSellPrice = useMemo(
+    () => filteredDrafts.reduce((sum, p) => sum + draftSellTotal(p), 0),
+    [filteredDrafts]
+  )
+
+  const totalProfit = totalSellPrice - totalAuditBillCost
 
   const okMarkedCount = useMemo(
     () => (auditLocalReady ? countDraftAuditOk(filteredDraftIds, auditOk) : 0),
@@ -482,7 +494,7 @@ export default function DraftEntriesPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="mb-6 grid gap-4 sm:grid-cols-2">
+          <div className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             <div className="rounded-lg border border-dashed border-primary/30 bg-primary/5 px-4 py-3">
               <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
                 All lines bill total (this device)
@@ -493,6 +505,28 @@ export default function DraftEntriesPage() {
               <p className="mt-1 text-xs text-muted-foreground">
                 {filteredDrafts.length} shown row{filteredDrafts.length === 1 ? "" : "s"} — compare with
                 supplier bill amount.
+              </p>
+            </div>
+            <div className="rounded-lg border border-dashed border-sky-500/35 bg-sky-500/5 px-4 py-3">
+              <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                Total sell price
+              </p>
+              <p className="mt-1 text-2xl font-semibold tabular-nums text-foreground">
+                {formatCurrency(totalSellPrice)}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Stock × sell price. Total if every shown item sells at its sell price.
+              </p>
+            </div>
+            <div className="rounded-lg border border-dashed border-amber-500/40 bg-amber-500/5 px-4 py-3">
+              <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                Total profit
+              </p>
+              <p className="mt-1 text-2xl font-semibold tabular-nums text-foreground">
+                {formatCurrency(totalProfit)}
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Total sell price minus total cost.
               </p>
             </div>
             <div className="rounded-lg border border-dashed border-emerald-500/35 bg-emerald-500/5 px-4 py-3">
