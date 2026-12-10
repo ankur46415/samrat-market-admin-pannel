@@ -126,8 +126,16 @@ export function BarcodeScannerInput({
         </div>
       ) : (
         <p className="text-xs text-muted-foreground">
-          Use <span className="font-medium">Camera</span> on mobile, <span className="font-medium">Gun</span>{" "}
-          for USB/Bluetooth scanner, or type manually.
+          {enableCamera ? (
+            <>
+              Use <span className="font-medium">Camera</span> on mobile,{" "}
+              <span className="font-medium">Gun</span> for USB/Bluetooth scanner, or type manually.
+            </>
+          ) : (
+            <>
+              Use <span className="font-medium">Gun</span> for USB/Bluetooth scanner, or type manually.
+            </>
+          )}
         </p>
       )}
     </div>

@@ -80,6 +80,7 @@ const mainNavItems = [
       { title: "Draft Catalog", url: "/inventory/draft-catalog" },
       { title: "All Products", url: "/inventory" },
       { title: "Add product & batch", url: "/inventory/add" },
+      { title: "Stock Inward", url: "/inventory/stock-inward" },
       { title: "Categories", url: "/inventory/categories" },
       { title: "New Category", url: "/inventory/categories?new=1" },
       { title: "Low Stock", url: "/inventory/low-stock" },
