@@ -3,10 +3,20 @@
 import { useMemo, useState } from "react"
 import Link from "next/link"
 import { format } from "date-fns"
-import { ArrowLeft, Loader2, PackagePlus, Search } from "lucide-react"
+import { ArrowLeft, Loader2, PackagePlus, Search, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { useProducts } from "@/hooks/use-firestore"
 import { BarcodeScannerInput } from "@/components/inventory/barcode-scanner-input"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -25,6 +35,7 @@ import {
 import {
   addStockInward,
   availableBatchQuantity,
+  deleteStockInwardBatch,
   findProductsByBarcode,
   getProductForInward,
   listProductInwardBatches,
@@ -67,6 +78,11 @@ function isRealExpiry(date: Date): boolean {
   return !Number.isNaN(date.getTime()) && date.getFullYear() < 9000
 }
 
+function inwardErrorMessage(error: unknown, fallback: string): string {
+  const message = error instanceof Error ? error.message : fallback
+  return message
+}
+
 export function StockInwardScreen() {
   const { products, loading: productsLoading } = useProducts()
   const [barcode, setBarcode] = useState("")
@@ -80,6 +96,8 @@ export function StockInwardScreen() {
   const [expiry, setExpiry] = useState("")
   const [noExpiry, setNoExpiry] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [batchToDelete, setBatchToDelete] = useState<StockInwardBatch | null>(null)
+  const [deleting, setDeleting] = useState(false)
 
   const nameMatches = useMemo(() => {
     const q = nameQuery.trim().toLowerCase()
@@ -146,7 +164,7 @@ export function StockInwardScreen() {
       setBarcodeMatches(matches)
     } catch (error) {
       console.error("Stock inward barcode lookup failed:", error)
-      toast.error(error instanceof Error ? error.message : "Could not look up that barcode")
+      toast.error(inwardErrorMessage(error, "Could not look up that barcode"))
     } finally {
       setLookingUp(false)
     }
@@ -177,26 +195,57 @@ export function StockInwardScreen() {
         purchasePrice: parsedPrice,
         expiryDate,
         noExpiry,
+        currentStock: selected.stock,
       })
-      const [product, batches] = await Promise.all([
-        getProductForInward(selected.id),
-        listProductInwardBatches(selected.id),
-      ])
+      const nextStock = stockTotalAfterInward(selected.stock, 0, parsedQty)
+      const newBatch: StockInwardBatch = {
+        id: result.batchId,
+        quantity: result.quantity,
+        receivedQuantity: result.quantity,
+        purchasePrice: result.purchasePrice,
+        expiryDate: result.expiryDate,
+        createdAt: new Date(),
+        noExpiry: result.noExpiry,
+        source: "stock-inward",
+      }
       setSelected({
-        ...(product ?? selected),
-        stock: product?.stock ?? result.stock,
-        batches,
+        ...selected,
+        stock: nextStock,
+        batches: [newBatch, ...selected.batches],
       })
       setQuantity("")
       setPurchasePrice("")
       setExpiry("")
       setNoExpiry(false)
-      toast.success(`Stock updated to ${formatQty(result.stock, selected.unit)}`)
+      toast.success(`Stock updated to ${formatQty(nextStock, selected.unit)}`)
     } catch (error) {
       console.error("Stock inward save failed:", error)
-      toast.error(error instanceof Error ? error.message : "Could not save stock inward")
+      toast.error(inwardErrorMessage(error, "Could not save stock inward"))
     } finally {
       setSaving(false)
+    }
+  }
+
+  const handleDelete = async () => {
+    if (!selected || !batchToDelete || deleting) return
+    const removed = batchToDelete
+    setDeleting(true)
+    try {
+      const removeQty = removed.quantity > 0 ? removed.quantity : 0
+      await deleteStockInwardBatch(selected.id, removed.id, removeQty, selected.stock)
+      const nextStock = stockTotalAfterInward(selected.stock, 0, 0) - removeQty
+      setSelected({
+        ...selected,
+        stock: nextStock > 0 ? Math.round(nextStock * 1000) / 1000 : 0,
+        batches: selected.batches.filter((batch) => batch.id !== removed.id),
+      })
+      toast.success("Batch deleted")
+      setBatchToDelete(null)
+    } catch (error) {
+      console.error("Stock inward batch delete failed:", error)
+      toast.error(inwardErrorMessage(error, "Could not delete that batch"))
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -488,6 +537,7 @@ export function StockInwardScreen() {
                           <TableHead className={cn(invTableHeadClass, "text-right")}>Purchase price</TableHead>
                           <TableHead className={invTableHeadClass}>Expiry</TableHead>
                           <TableHead className={invTableHeadClass}>Entry</TableHead>
+                          <TableHead className={cn(invTableHeadClass, "w-16 text-right")}> </TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -521,6 +571,19 @@ export function StockInwardScreen() {
                                 <span className="text-muted-foreground">Existing</span>
                               )}
                             </TableCell>
+                            <TableCell className={cn(invTableCellClass, "text-right")}>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="h-8 w-8 text-destructive hover:text-destructive"
+                                disabled={deleting || saving}
+                                aria-label="Delete batch"
+                                onClick={() => setBatchToDelete(batch)}
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </TableCell>
                           </TableRow>
                         ))}
                       </TableBody>
@@ -532,6 +595,32 @@ export function StockInwardScreen() {
           </Card>
         </form>
       ) : null}
+
+      <AlertDialog open={batchToDelete != null} onOpenChange={(open) => !open && !deleting && setBatchToDelete(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete this batch?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {batchToDelete
+                ? `Available ${formatQty(batchToDelete.quantity, selected?.unit ?? "pcs")} is stock se hat jayegi. Doosri batches same rahengi.`
+                : "This batch will be removed."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={deleting}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={(event) => {
+                event.preventDefault()
+                void handleDelete()
+              }}
+            >
+              {deleting ? "Deleting…" : "Delete"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }

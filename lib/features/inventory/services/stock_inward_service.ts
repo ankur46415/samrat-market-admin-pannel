@@ -1,13 +1,14 @@
 import {
+  addDoc,
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
   query,
-  runTransaction,
   Timestamp,
+  updateDoc,
   where,
-  type DocumentData,
 } from "firebase/firestore"
 import { db } from "@/lib/firebase"
 import { col } from "@/lib/account-mode"
@@ -50,7 +51,10 @@ export type StockInwardBatch = {
 export type StockInwardResult = {
   productId: string
   batchId: string
-  stock: number
+  quantity: number
+  purchasePrice: number
+  expiryDate: Date
+  noExpiry: boolean
 }
 
 function roundQty(value: number): number {
@@ -201,6 +205,7 @@ export async function addStockInward(input: {
   purchasePrice: number
   expiryDate: Date | null
   noExpiry: boolean
+  currentStock: number
 }): Promise<StockInwardResult> {
   const productId = input.productId.trim()
   if (!productId) throw new Error("Select an existing product")
@@ -227,68 +232,48 @@ export async function addStockInward(input: {
   }
 
   const productRef = doc(db, col("products"), productId)
-  const batchesRef = collection(db, col("products"), productId, "batches")
-  const batchRef = doc(batchesRef)
-  const openingRef = doc(batchesRef)
-  const existingBatches = await getDocs(batchesRef)
-  // A transaction can re-read a few hundred documents. Above that, add onto the stock field.
-  const canReReadBatches = existingBatches.size <= 450
-
-  const stock = await runTransaction(db, async (tx) => {
-    const productSnap = await tx.get(productRef)
-    if (!productSnap.exists()) {
-      throw new Error("Product not found. Stock inward only updates an existing product.")
-    }
-
-    const productData = productSnap.data() as Record<string, unknown>
-    const currentStock = coerceProductStockFromFirestore(productData)
-    let nextStock: number
-    let openingQty = 0
-    if (canReReadBatches) {
-      // Re-read known batches only. Their documents are never written here.
-      let existingBatchQty = 0
-      for (const batchDoc of existingBatches.docs) {
-        const fresh = await tx.get(batchDoc.ref)
-        if (!fresh.exists()) continue
-        const quantityOnBatch = firestoreNumber((fresh.data() as DocumentData).quantity, 0)
-        if (quantityOnBatch > 0) existingBatchQty += quantityOnBatch
-      }
-      const alreadyCaptured = productData.stockOpeningCaptured === true
-      const gap = roundQty(Math.max(0, currentStock) - existingBatchQty)
-      if (!alreadyCaptured && gap > 0) openingQty = gap
-      nextStock = stockTotalAfterInward(currentStock, existingBatchQty, quantity)
-    } else {
-      const current = currentStock > 0 ? currentStock : 0
-      nextStock = roundQty(current + quantity)
-    }
-
-    if (openingQty > 0) {
-      tx.set(openingRef, {
-        expiryDate: Timestamp.fromDate(NO_EXPIRY_BATCH_DATE),
-        quantity: openingQty,
-        receivedQuantity: openingQty,
-        createdAt: Timestamp.fromDate(convertTimestamp(productData.createdAt)),
-        source: "opening-stock",
-        noExpiry: true,
-      })
-    }
-
-    tx.set(batchRef, {
-      expiryDate: Timestamp.fromDate(expiryDate),
-      quantity,
-      receivedQuantity: quantity,
-      costPrice: purchasePrice,
-      createdAt: Timestamp.now(),
-      source: "stock-inward",
-      ...(input.noExpiry ? { noExpiry: true } : {}),
-    })
-    tx.update(productRef, {
-      stock: nextStock,
-      updatedAt: Timestamp.now(),
-      ...(openingQty > 0 ? { stockOpeningCaptured: true } : {}),
-    })
-    return nextStock
+  const batchRef = await addDoc(collection(db, col("products"), productId, "batches"), {
+    expiryDate: Timestamp.fromDate(expiryDate),
+    quantity,
+    receivedQuantity: quantity,
+    costPrice: purchasePrice,
+    createdAt: Timestamp.now(),
+    source: "stock-inward",
+    ...(input.noExpiry ? { noExpiry: true } : {}),
+  })
+  const current = Number.isFinite(input.currentStock) && input.currentStock > 0 ? input.currentStock : 0
+  await updateDoc(productRef, {
+    stock: roundQty(current + quantity),
+    updatedAt: Timestamp.now(),
   })
 
-  return { productId, batchId: batchRef.id, stock }
+  return {
+    productId,
+    batchId: batchRef.id,
+    quantity,
+    purchasePrice,
+    expiryDate,
+    noExpiry: input.noExpiry,
+  }
+}
+
+/** Remove one batch. Other batches are not changed. Stock drops by that batch's available quantity. */
+export async function deleteStockInwardBatch(
+  productId: string,
+  batchId: string,
+  availableQuantity: number,
+  currentStock: number
+): Promise<void> {
+  const product = productId.trim()
+  const batch = batchId.trim()
+  if (!product || !batch) throw new Error("Select a batch to delete")
+
+  const remove = Number(availableQuantity)
+  const safeRemove = Number.isFinite(remove) && remove > 0 ? roundQty(remove) : 0
+  const current = Number.isFinite(currentStock) && currentStock > 0 ? currentStock : 0
+  await deleteDoc(doc(db, col("products"), product, "batches", batch))
+  await updateDoc(doc(db, col("products"), product), {
+    stock: roundQty(Math.max(0, current - safeRemove)),
+    updatedAt: Timestamp.now(),
+  })
 }
