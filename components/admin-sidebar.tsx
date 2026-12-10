@@ -23,6 +23,7 @@ import {
   IndianRupee,
   MessageSquare,
   Scale,
+  CalendarClock,
 } from "lucide-react"
 import Image from "next/image"
 import {
@@ -88,6 +89,11 @@ const mainNavItems = [
     title: "Loose Items",
     url: "/loose-items",
     icon: Scale,
+  },
+  {
+    title: "Expiry",
+    url: "/expiry",
+    icon: CalendarClock,
   },
   {
     title: "Manage Dropdown",
