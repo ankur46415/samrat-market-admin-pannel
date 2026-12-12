@@ -99,6 +99,7 @@ function ManageDropdownContent() {
             renameItem={brands.renameItem}
             deleteItem={brands.deleteItem}
             embedded
+            searchable
           />
         </TabsContent>
 
@@ -113,6 +114,7 @@ function ManageDropdownContent() {
             renameItem={tags.renameItem}
             deleteItem={tags.deleteItem}
             embedded
+            searchable
           />
         </TabsContent>
 

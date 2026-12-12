@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { toast } from "sonner"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
@@ -22,7 +22,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Loader2, Package, Pencil, Plus, Trash2 } from "lucide-react"
+import { Loader2, Package, Pencil, Plus, Search, Trash2 } from "lucide-react"
 
 export type NamedListItem = { id: string; name: string; productCount: number }
 
@@ -37,6 +37,8 @@ type InventoryNamedListPageProps = {
   deleteItem: (name: string, moveProductsTo?: string) => Promise<number | void>
   /** When true, omit page title block (used inside Dropdown Management tabs). */
   embedded?: boolean
+  /** Name filter above the list. Used on Brand and Tag. */
+  searchable?: boolean
 }
 
 export function InventoryNamedListPage({
@@ -49,6 +51,7 @@ export function InventoryNamedListPage({
   renameItem,
   deleteItem,
   embedded = false,
+  searchable = false,
 }: InventoryNamedListPageProps) {
   const [createOpen, setCreateOpen] = useState(false)
   const [renameFrom, setRenameFrom] = useState<string | null>(null)
@@ -58,6 +61,13 @@ export function InventoryNamedListPage({
   const [moveToName, setMoveToName] = useState("")
   const [nameDraft, setNameDraft] = useState("")
   const [saving, setSaving] = useState(false)
+  const [search, setSearch] = useState("")
+
+  const visibleItems = useMemo(() => {
+    const query = search.trim().toLowerCase()
+    if (!searchable || !query) return items
+    return items.filter((item) => item.name.toLowerCase().includes(query))
+  }, [items, search, searchable])
 
   const swapOptions =
     deleteTarget == null
@@ -168,6 +178,19 @@ export function InventoryNamedListPage({
         </Button>
       </div>
 
+      {searchable && items.length > 0 ? (
+        <div className="relative max-w-md">
+          <Search className="pointer-events-none absolute top-2.5 left-2.5 h-4 w-4 text-muted-foreground" />
+          <Input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={`Search ${title.toLowerCase()}`}
+            className="pl-8"
+            aria-label={`Search ${title.toLowerCase()}`}
+          />
+        </div>
+      ) : null}
+
       {items.length === 0 ? (
         <Card>
           <CardContent className="flex flex-col items-center justify-center py-12">
@@ -180,8 +203,11 @@ export function InventoryNamedListPage({
           </CardContent>
         </Card>
       ) : (
+        visibleItems.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No {title.toLowerCase()} match this search.</p>
+      ) : (
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-          {items.map((item) => (
+          {visibleItems.map((item) => (
             <Card key={item.id} className="transition-shadow hover:shadow-md">
               <CardHeader className="pb-2">
                 <div className="flex items-start justify-between gap-2">
@@ -208,6 +234,7 @@ export function InventoryNamedListPage({
             </Card>
           ))}
         </div>
+        )
       )}
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>

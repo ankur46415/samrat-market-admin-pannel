@@ -168,6 +168,7 @@ export function ExpiryManagementScreen() {
   const counts = useMemo(() => {
     const next = { 3: 0, 7: 0, 15: 0, 30: 0 }
     for (const product of tagged) {
+      if (product.stock <= 0) continue
       const expiry = productExpiryDate(product)
       if (!expiry) continue
       for (const window of WINDOWS) {
@@ -184,6 +185,7 @@ export function ExpiryManagementScreen() {
       .map((product) => ({ product, expiry: productExpiryDate(product) }))
       .filter((row) => {
         if (windowDays != null) {
+          if (row.product.stock <= 0) return false
           if (row.expiry == null || !inNextDays(row.expiry, windowDays, today)) return false
         }
         if (!searchText) return true
@@ -347,7 +349,9 @@ export function ExpiryManagementScreen() {
                       </TableCell>
                       <TableCell>{expiry ? format(expiry, "dd MMM yyyy") : "—"}</TableCell>
                       <TableCell>
-                        {left == null ? (
+                        {product.stock <= 0 ? (
+                          <Badge variant="outline">Out of stock</Badge>
+                        ) : left == null ? (
                           "—"
                         ) : (
                           <Badge variant={left < 0 ? "destructive" : left <= 7 ? "secondary" : "outline"}>
