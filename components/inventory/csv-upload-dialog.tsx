@@ -13,7 +13,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
 import { Alert, AlertDescription } from "@/components/ui/alert"
-import { useProducts } from "@/hooks/use-firestore"
+import { bulkAddInventoryProducts } from "@/lib/inventory/inventory-page-lookup"
 import { toast } from "sonner"
 import { RACK_OPTIONS_SET } from "@/lib/rack-options"
 
@@ -37,7 +37,6 @@ interface CsvRow {
 }
 
 export function CsvUploadDialog({ open, onOpenChange }: CsvUploadDialogProps) {
-  const { bulkAddProducts } = useProducts()
   const [uploading, setUploading] = useState(false)
   const [progress, setProgress] = useState(0)
   const [error, setError] = useState<string | null>(null)
@@ -136,7 +135,7 @@ export function CsvUploadDialog({ open, onOpenChange }: CsvUploadDialogProps) {
             await new Promise((r) => setTimeout(r, 100))
           }
 
-          await bulkAddProducts(products)
+          await bulkAddInventoryProducts(products)
           
           setSuccess(true)
           toast.success(`Successfully imported ${products.length} products`)

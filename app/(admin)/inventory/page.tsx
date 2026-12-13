@@ -26,7 +26,18 @@ import {
   ChevronDown,
 } from "lucide-react"
 import { format, differenceInCalendarDays, startOfDay } from "date-fns"
-import { useProducts, useProductBrands, useProductTags } from "@/hooks/use-firestore"
+import { useAccountModeScope } from "@/components/account-mode-provider"
+import {
+  bulkMoveInventoryToDraft,
+  bulkUpdateInventoryCategory,
+  bulkUpdateInventoryFields,
+  deleteInventoryProduct,
+  loadAllInventoryProductsForExport,
+  loadInventoryRegistryNames,
+  moveInventoryToDraft,
+  searchInventoryByBarcode,
+  searchInventoryProducts,
+} from "@/lib/inventory/inventory-page-lookup"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -54,7 +65,6 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Badge } from "@/components/ui/badge"
 import { OrderRefLabel } from "@/components/inventory/order-picker"
-import { Skeleton } from "@/components/ui/skeleton"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Label } from "@/components/ui/label"
@@ -80,7 +90,7 @@ import { BarcodeDialog } from "@/components/inventory/barcode-dialog"
 import { CsvUploadDialog } from "@/components/inventory/csv-upload-dialog"
 import { BarcodeScannerInput } from "@/components/inventory/barcode-scanner-input"
 import type { Product, ProductBatch } from "@/lib/types"
-import { barcodesMatch, isLowStockProduct } from "@/lib/stock"
+import { isLowStockProduct } from "@/lib/stock"
 import {
   inventoryTableFrameClassName,
   invTableHeadClass,
@@ -127,17 +137,12 @@ function ExpiryCell({ date, noExpiry }: { date: Date; noExpiry?: boolean }) {
 }
 
 export default function InventoryPage() {
-  const {
-    products,
-    loading,
-    deleteProduct,
-    bulkUpdateProductCategory,
-    bulkUpdateProductFields,
-    bulkMoveToDraftList,
-    moveToDraftList,
-  } = useProducts()
-  const { names: brandFilterOptions } = useProductBrands()
-  const { names: tagFilterOptions } = useProductTags()
+  const accountMode = useAccountModeScope()
+  const [products, setProducts] = useState<Product[]>([])
+  const [loading, setLoading] = useState(false)
+  const [brandFilterOptions, setBrandFilterOptions] = useState<string[]>([])
+  const [tagFilterOptions, setTagFilterOptions] = useState<string[]>([])
+  const [categoryOptions, setCategoryOptions] = useState<string[]>([])
   const [search, setSearch] = useState("")
   const [searchMode, setSearchMode] = useState<"text" | "scan">("text")
   const [categoryFilter, setCategoryFilter] = useState<string>("all")
@@ -169,10 +174,95 @@ export default function InventoryPage() {
   const [lazyBatchRows, setLazyBatchRows] = useState<BatchRow[]>([])
   const [batchesLoading, setBatchesLoading] = useState(false)
 
-  const categories = useMemo(() => {
-    const cats = [...new Set(products.map((p) => p.category))]
-    return cats.filter(Boolean).sort()
-  }, [products])
+  const categories = categoryOptions
+
+  useEffect(() => {
+    let cancelled = false
+    Promise.all([
+      loadInventoryRegistryNames("product_brands"),
+      loadInventoryRegistryNames("product_tags"),
+      loadInventoryRegistryNames("product_categories"),
+    ])
+      .then(([brands, tags, cats]) => {
+        if (cancelled) return
+        setBrandFilterOptions(brands)
+        setTagFilterOptions(tags)
+        setCategoryOptions(cats)
+      })
+      .catch((err) => {
+        console.error("Inventory filter lists failed:", err)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [accountMode])
+
+  useEffect(() => {
+    setProducts([])
+    setSelectedIds(new Set())
+  }, [accountMode])
+
+  useEffect(() => {
+    if (searchMode !== "text") return
+    const text = search.trim()
+    if (text.length < 2) {
+      setProducts([])
+      setLoading(false)
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      setLoading(true)
+      searchInventoryProducts(text)
+        .then((rows) => {
+          if (!cancelled) setProducts(rows)
+        })
+        .catch((err) => {
+          console.error("Inventory search failed:", err)
+          if (!cancelled) {
+            setProducts([])
+            toast.error(err instanceof Error ? err.message : "Could not search products")
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false)
+        })
+    }, 350)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [accountMode, search, searchMode])
+
+  const lookupScannedBarcode = async (code: string) => {
+    const cleaned = code.trim()
+    if (!cleaned) return
+    setLoading(true)
+    try {
+      const rows = await searchInventoryByBarcode(cleaned)
+      setProducts(rows)
+      if (rows.length === 0) toast.error("No existing product for this barcode")
+    } catch (err) {
+      console.error("Inventory barcode lookup failed:", err)
+      setProducts([])
+      toast.error(err instanceof Error ? err.message : "Could not look up that barcode")
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const refreshCurrentResults = async () => {
+    if (searchMode === "scan") {
+      if (search.trim()) await lookupScannedBarcode(search)
+      return
+    }
+    const text = search.trim()
+    if (text.length < 2) {
+      setProducts([])
+      return
+    }
+    setProducts(await searchInventoryProducts(text))
+  }
 
   const selectedProducts = useMemo(
     () => products.filter((p) => selectedIds.has(p.id)),
@@ -180,21 +270,14 @@ export default function InventoryPage() {
   )
 
   const filteredProducts = useMemo(() => {
-    const q = search.trim()
-    const qLower = q.toLowerCase()
     return products.filter((product) => {
-      const matchesSearch =
-        !q ||
-        product.name.toLowerCase().includes(qLower) ||
-        (product.barcode != null &&
-          (barcodesMatch(product.barcode, q) || product.barcode.toLowerCase().includes(qLower)))
       const matchesCategory =
         categoryFilter === "all" || product.category === categoryFilter
       const brand = (product.brand ?? "").trim()
       const tag = (product.tag ?? "").trim()
       const matchesBrand = brandFilter === "all" || brand === brandFilter
       const matchesTag = tagFilter === "all" || tag === tagFilter
-      return matchesSearch && matchesCategory && matchesBrand && matchesTag
+      return matchesCategory && matchesBrand && matchesTag
     })
   }, [products, search, categoryFilter, brandFilter, tagFilter])
 
@@ -261,7 +344,8 @@ export default function InventoryPage() {
 
     setBulkSaving(true)
     try {
-      await bulkUpdateProductFields(ids, patch, products)
+      await bulkUpdateInventoryFields(ids, patch, products)
+      await refreshCurrentResults()
       toast.success(`Updated ${ids.length} product${ids.length === 1 ? "" : "s"}`)
       setSelectedIds(new Set())
       setBulkEditOpen(false)
@@ -278,7 +362,8 @@ export default function InventoryPage() {
     if (ids.length === 0) return
     setBulkMovingDraft(true)
     try {
-      const { moved, failed } = await bulkMoveToDraftList(ids)
+      const { moved, failed } = await bulkMoveInventoryToDraft(ids)
+      if (moved > 0) await refreshCurrentResults()
       if (moved > 0) {
         toast.success(`Moved ${moved} product${moved === 1 ? "" : "s"} to Draft Entries`)
       }
@@ -307,7 +392,8 @@ export default function InventoryPage() {
     if (ids.length === 0) return
     setBulkSaving(true)
     try {
-      await bulkUpdateProductCategory(ids, category)
+      await bulkUpdateInventoryCategory(ids, category)
+      await refreshCurrentResults()
       toast.success(`Moved ${ids.length} product${ids.length === 1 ? "" : "s"} to "${category}"`)
       setSelectedIds(new Set())
       setBulkCategoryOpen(false)
@@ -391,7 +477,8 @@ export default function InventoryPage() {
 
   const confirmDelete = async () => {
     if (productToDelete) {
-      await deleteProduct(productToDelete.id)
+      await deleteInventoryProduct(productToDelete.id)
+      setProducts((prev) => prev.filter((product) => product.id !== productToDelete.id))
       setDeleteDialogOpen(false)
       setProductToDelete(null)
     }
@@ -401,7 +488,8 @@ export default function InventoryPage() {
     if (!productToDraft) return
     setMovingToDraft(true)
     try {
-      await moveToDraftList(productToDraft.id)
+      await moveInventoryToDraft(productToDraft.id)
+      setProducts((prev) => prev.filter((product) => product.id !== productToDraft.id))
       toast.success(`"${productToDraft.name}" moved to Draft Entries as Inactive`)
       setProductToDraft(null)
     } catch (e) {
@@ -417,8 +505,8 @@ export default function InventoryPage() {
     setBarcodeDialogOpen(true)
   }
 
-  const handleExportCatalogCsv = (scope: "all" | "selected") => {
-    const list = scope === "selected" ? selectedProducts : products
+  const handleExportCatalogCsv = async (scope: "all" | "selected") => {
+    const list = scope === "selected" ? selectedProducts : await loadAllInventoryProductsForExport()
     if (list.length === 0) {
       toast.error(scope === "selected" ? "Select products to export" : "No products to export")
       return
@@ -427,18 +515,14 @@ export default function InventoryPage() {
     toast.success(`Exported ${list.length} product${list.length === 1 ? "" : "s"} to products.csv`)
   }
 
-  const handleExportCatalogJson = (scope: "all" | "selected") => {
-    const list = scope === "selected" ? selectedProducts : products
+  const handleExportCatalogJson = async (scope: "all" | "selected") => {
+    const list = scope === "selected" ? selectedProducts : await loadAllInventoryProductsForExport()
     if (list.length === 0) {
       toast.error(scope === "selected" ? "Select products to export" : "No products to export")
       return
     }
     downloadProductsCatalogJson(list)
     toast.success(`Exported ${list.length} product${list.length === 1 ? "" : "s"} to products.json`)
-  }
-
-  if (loading) {
-    return <InventorySkeleton />
   }
 
   return (
@@ -461,22 +545,22 @@ export default function InventoryPage() {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-56">
-              <DropdownMenuItem onClick={() => handleExportCatalogCsv("all")}>
+              <DropdownMenuItem onClick={() => void handleExportCatalogCsv("all")}>
                 Export CSV — all products
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => handleExportCatalogJson("all")}>
+              <DropdownMenuItem onClick={() => void handleExportCatalogJson("all")}>
                 Export JSON — all products
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 disabled={selectedIds.size === 0}
-                onClick={() => handleExportCatalogCsv("selected")}
+                onClick={() => void handleExportCatalogCsv("selected")}
               >
                 Export CSV — selected ({selectedIds.size})
               </DropdownMenuItem>
               <DropdownMenuItem
                 disabled={selectedIds.size === 0}
-                onClick={() => handleExportCatalogJson("selected")}
+                onClick={() => void handleExportCatalogJson("selected")}
               >
                 Export JSON — selected ({selectedIds.size})
               </DropdownMenuItem>
@@ -507,9 +591,9 @@ export default function InventoryPage() {
           <p className="text-xs text-muted-foreground">shown</p>
         </div>
         <div className="rounded-xl border border-border/70 bg-gradient-to-br from-card to-muted/20 p-4 shadow-sm sm:col-span-2">
-          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">All products</p>
+          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Loaded</p>
           <p className="mt-1 text-2xl font-semibold tabular-nums tracking-tight">{products.length}</p>
-          <p className="text-xs text-muted-foreground">total</p>
+          <p className="text-xs text-muted-foreground">from search or scan</p>
         </div>
       </div>
 
@@ -525,7 +609,11 @@ export default function InventoryPage() {
                 variant={searchMode === "text" ? "default" : "outline"}
                 size="sm"
                 className="gap-2 rounded-lg"
-                onClick={() => setSearchMode("text")}
+                onClick={() => {
+                  setSearchMode("text")
+                  setSearch("")
+                  setProducts([])
+                }}
               >
                 <Search className="h-4 w-4" />
                 Search by name
@@ -535,7 +623,11 @@ export default function InventoryPage() {
                 variant={searchMode === "scan" ? "default" : "outline"}
                 size="sm"
                 className="gap-2 rounded-lg"
-                onClick={() => setSearchMode("scan")}
+                onClick={() => {
+                  setSearchMode("scan")
+                  setSearch("")
+                  setProducts([])
+                }}
               >
                 <ScanBarcode className="h-4 w-4" />
                 Scan barcode
@@ -569,6 +661,7 @@ export default function InventoryPage() {
                   <BarcodeScannerInput
                     value={search}
                     onChange={setSearch}
+                    onCommit={(code) => void lookupScannedBarcode(code)}
                     placeholder="Scan barcode with gun or type and press Enter…"
                     className="h-11 rounded-lg border-border/80 shadow-sm"
                   />
@@ -725,8 +818,12 @@ export default function InventoryPage() {
                             <div className="flex h-12 w-12 items-center justify-center rounded-full bg-muted">
                               <Inbox className="h-6 w-6 text-muted-foreground" />
                             </div>
-                            <p className="font-medium text-foreground">No products match</p>
-                            <p className="max-w-sm text-sm text-muted-foreground">Try a different search or add a new item.</p>
+                            <p className="font-medium text-foreground">
+                              {loading ? "Searching…" : "No products match"}
+                            </p>
+                            <p className="max-w-sm text-sm text-muted-foreground">
+                              Search by name or scan a barcode to load products.
+                            </p>
                             <Button asChild variant="outline" size="sm" className="mt-2">
                               <Link href="/inventory/add">Add product & batch</Link>
                             </Button>
@@ -1145,27 +1242,6 @@ export default function InventoryPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-    </div>
-  )
-}
-
-function InventorySkeleton() {
-  return (
-    <div className="mx-auto max-w-7xl space-y-8 pb-10">
-      <div className="flex flex-col gap-4 border-b pb-8 sm:flex-row sm:justify-between">
-        <div className="space-y-2">
-          <Skeleton className="h-4 w-24" />
-          <Skeleton className="h-9 w-64" />
-          <Skeleton className="h-4 w-full max-w-md" />
-        </div>
-        <Skeleton className="h-10 w-40" />
-      </div>
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <Skeleton className="h-24 rounded-xl" />
-        <Skeleton className="h-24 rounded-xl" />
-        <Skeleton className="h-24 rounded-xl sm:col-span-2" />
-      </div>
-      <Skeleton className="h-[420px] rounded-xl" />
     </div>
   )
 }

@@ -39,7 +39,7 @@ import { toast } from "sonner"
 import { normalizeProductUnit, parseMinStockInput } from "@/lib/stock"
 import { discountedUnitPrice, parseDiscountInput, clampDiscountPercent } from "@/lib/billing/line-discount"
 import type { Product, ProductBatch } from "@/lib/types"
-import { collection, getDocs, Timestamp } from "firebase/firestore"
+import { collection, doc, getDocs, Timestamp, updateDoc } from "firebase/firestore"
 import { db } from "@/lib/firebase"
 import { RACK_OPTIONS, RACK_OPTIONS_SET } from "@/lib/rack-options"
 import { STATUS_OPTIONS, STATUS_OPTIONS_SET } from "@/lib/status-options"
@@ -71,6 +71,28 @@ function sellingPriceFromMrp(mrp: string, discountPercent: string): string | nul
 function discountPercentFromMrpPrice(mrp: number, price: number): string {
   if (!Number.isFinite(mrp) || mrp <= 0 || !Number.isFinite(price)) return ""
   return String(clampDiscountPercent(((mrp - price) / mrp) * 100))
+}
+
+function toDateInputValue(date: Date): string {
+  if (Number.isNaN(date.getTime()) || date.getFullYear() >= 9000) return ""
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, "0")
+  const day = String(date.getDate()).padStart(2, "0")
+  return `${year}-${month}-${day}`
+}
+
+/** Same lot the Expiry page shows: soonest real expiry among lots that still have stock. */
+function displayedExpiryBatch(batches: ProductBatch[]): ProductBatch | undefined {
+  const dated = batches.filter(
+    (batch) => !batch.noExpiry && !Number.isNaN(batch.expiryDate.getTime()) && batch.expiryDate.getFullYear() < 9000
+  )
+  const withStock = dated.filter((batch) => batch.quantity > 0)
+  const pool = withStock.length > 0 ? withStock : dated
+  if (pool.length === 0) return undefined
+  return pool.reduce(
+    (soonest, batch) => (batch.expiryDate.getTime() < soonest.expiryDate.getTime() ? batch : soonest),
+    pool[0]
+  )
 }
 
 function batchExpiryPill(expiry: Date) {
@@ -122,6 +144,7 @@ export default function EditProductPage({
   const { names: supplierNameOptions, contactForName } = useSupplierRegistrySnapshot()
   const formHydratedForId = useRef<string | null>(null)
   const batchesHydratedForId = useRef<string | null>(null)
+  const loadedExpiry = useRef("")
 
   useEffect(() => {
     if (product) {
@@ -151,6 +174,7 @@ export default function EditProductPage({
         minStock: String(product.minStock),
         stock: String(product.stock),
       })
+      loadedExpiry.current = product.expiry || ""
       setOrder(orderRefOf(product))
     }
   }, [product])
@@ -178,6 +202,7 @@ export default function EditProductPage({
                 createdRaw instanceof Timestamp
                   ? createdRaw.toDate()
                   : new Date(String(createdRaw ?? "")),
+              ...(bd.noExpiry === true ? { noExpiry: true } : {}),
             }
           })
           .sort((a, b) => a.expiryDate.getTime() - b.expiryDate.getTime())
@@ -197,7 +222,14 @@ export default function EditProductPage({
     if (batchesHydratedForId.current === id) return
     batchesHydratedForId.current = id
     const total = productBatches.reduce((s, b) => s + b.quantity, 0)
-    setFormData((prev) => ({ ...prev, stock: String(total) }))
+    const shown = displayedExpiryBatch(productBatches)
+    const shownExpiry = shown ? toDateInputValue(shown.expiryDate) : ""
+    if (shownExpiry) loadedExpiry.current = shownExpiry
+    setFormData((prev) => ({
+      ...prev,
+      stock: String(total),
+      ...(shownExpiry ? { expiry: shownExpiry } : {}),
+    }))
   }, [id, productBatches])
 
   const handleMrpChange = (mrp: string) => {
@@ -284,8 +316,27 @@ export default function EditProductPage({
       updatePayload.supplierContact = supplierName
         ? contactForName(supplierName) || null
         : null
-      if (formData.expiry) {
+      const expiryBatch = displayedExpiryBatch(productBatches)
+      const expiryChanged = formData.expiry !== loadedExpiry.current
+      if (formData.expiry && (expiryChanged || productBatches.length === 0)) {
         updatePayload.expiry = formData.expiry
+      }
+      if (expiryChanged && formData.expiry && expiryBatch && toDateInputValue(expiryBatch.expiryDate) !== formData.expiry) {
+        const nextExpiry = new Date(formData.expiry)
+        if (Number.isNaN(nextExpiry.getTime())) {
+          toast.error("Enter a valid expiry date")
+          setSaving(false)
+          return
+        }
+        await updateDoc(doc(db, col("products"), id, "batches", expiryBatch.id), {
+          expiryDate: Timestamp.fromDate(nextExpiry),
+          noExpiry: false,
+        })
+        const nextBatches = productBatches.map((batch) =>
+          batch.id === expiryBatch.id ? { ...batch, expiryDate: nextExpiry, noExpiry: false } : batch
+        )
+        const soonest = displayedExpiryBatch(nextBatches)
+        if (soonest) updatePayload.expiry = toDateInputValue(soonest.expiryDate) || formData.expiry
       }
       const mrpVal = formData.mrp.trim() ? parseFloat(formData.mrp) : undefined
       if (mrpVal != null && Number.isFinite(mrpVal) && mrpVal > 0) {
@@ -517,6 +568,11 @@ export default function EditProductPage({
                       onChange={(e) => setFormData({ ...formData, expiry: e.target.value })}
                       className={inputClass}
                     />
+                    {productBatches.length > 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        Yeh date Expiry page wali next expiry hai. Save karne par usi lot ki expiry update hoti hai.
+                      </p>
+                    ) : null}
                   </div>
                 </div>
 
