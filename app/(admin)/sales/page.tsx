@@ -50,6 +50,7 @@ import {
   salesGrossProfit,
   salesTotalCost,
 } from "@/lib/sales/sale-profit"
+import { productHistoryRows } from "@/lib/sales/product-history"
 
 import { DateRange } from "react-day-picker"
 
@@ -231,6 +232,13 @@ export default function SalesHistoryPage() {
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null)
   const [detailDialogOpen, setDetailDialogOpen] = useState(false)
   const [editDialogOpen, setEditDialogOpen] = useState(false)
+  const [productQuery, setProductQuery] = useState("")
+  const [productDateMode, setProductDateMode] = useState<SalesDateFilterMode>("range")
+  const [productSingleDay, setProductSingleDay] = useState<Date>(() => new Date())
+  const [productDateRange, setProductDateRange] = useState<DateRange>({
+    from: subDays(new Date(), 30),
+    to: new Date(),
+  })
 
   const productById = useMemo(() => new Map(products.map((p) => [p.id, p])), [products])
 
@@ -287,6 +295,23 @@ export default function SalesHistoryPage() {
 
   const showDateFilter = activeTab === "history" || activeTab === "profit"
 
+  const productRange = useMemo(
+    () => resolveCustomDateRange("history", productDateMode, productSingleDay, productDateRange),
+    [productDateMode, productSingleDay, productDateRange]
+  )
+  const productBounds = useMemo(() => periodBounds("history", productRange), [productRange])
+  const productPeriodSales = useMemo(() => {
+    if (!productBounds) return []
+    return salesInPeriod(sales, productBounds.from, productBounds.to)
+  }, [sales, productBounds])
+  const productRows = useMemo(
+    () => productHistoryRows(productPeriodSales, products, productQuery),
+    [productPeriodSales, products, productQuery]
+  )
+  const productQty = productRows.reduce((sum, row) => sum + row.quantity, 0)
+  const productSold = productRows.reduce((sum, row) => sum + row.sellAmount, 0)
+  const productProfit = productRows.reduce((sum, row) => sum + row.profit, 0)
+
   const handleDateRangeChange = useCallback((range: DateRange) => {
     setDateRange(range)
   }, [])
@@ -313,6 +338,92 @@ export default function SalesHistoryPage() {
           {showPrivateTotals ? "Hide totals" : "Show today & total sales"}
         </Button>
       </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Product history</CardTitle>
+          <CardDescription>
+            Search by product name or barcode. See how much sold, at which MRP, and the profit.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground" />
+            <Input
+              value={productQuery}
+              onChange={(event) => setProductQuery(event.target.value)}
+              placeholder="Product name or barcode"
+              className="pl-8"
+            />
+          </div>
+          <SalesDateFilter
+            label="Product period"
+            mode={productDateMode}
+            onModeChange={setProductDateMode}
+            singleDay={productSingleDay}
+            onSingleDayChange={setProductSingleDay}
+            dateRange={productDateRange}
+            onDateRangeChange={setProductDateRange}
+          />
+          {productQuery.trim().length < 2 ? (
+            <p className="text-sm text-muted-foreground">
+              Type at least 2 letters of the name, or the barcode.
+            </p>
+          ) : productRows.length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              No sales for this product in {periodLabel("history", productRange)}.
+            </p>
+          ) : (
+            <>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="rounded-lg border px-4 py-3">
+                  <p className="text-xs font-medium text-muted-foreground">Quantity sold</p>
+                  <p className="mt-1 text-xl font-semibold tabular-nums">{productQty}</p>
+                </div>
+                <div className="rounded-lg border px-4 py-3">
+                  <p className="text-xs font-medium text-muted-foreground">Sold amount</p>
+                  <p className="mt-1 text-xl font-semibold tabular-nums">{formatCurrency(productSold)}</p>
+                </div>
+                <div className="rounded-lg border px-4 py-3">
+                  <p className="text-xs font-medium text-muted-foreground">Profit</p>
+                  <p className="mt-1 text-xl font-semibold tabular-nums">{formatCurrency(productProfit)}</p>
+                </div>
+              </div>
+              <div className="overflow-x-auto rounded-lg border">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Product</TableHead>
+                      <TableHead>MRP</TableHead>
+                      <TableHead className="text-right">Qty</TableHead>
+                      <TableHead className="text-right">Sold</TableHead>
+                      <TableHead className="text-right">Profit</TableHead>
+                      <TableHead className="text-right">Bills</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {productRows.map((row) => (
+                      <TableRow key={row.key}>
+                        <TableCell>
+                          <div className="font-medium">{row.productName}</div>
+                          {row.barcode ? (
+                            <div className="font-mono text-xs text-muted-foreground">{row.barcode}</div>
+                          ) : null}
+                        </TableCell>
+                        <TableCell>{row.mrp != null ? formatCurrency(row.mrp) : "—"}</TableCell>
+                        <TableCell className="text-right tabular-nums">{row.quantity}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatCurrency(row.sellAmount)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatCurrency(row.profit)}</TableCell>
+                        <TableCell className="text-right tabular-nums">{row.billCount}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            </>
+          )}
+        </CardContent>
+      </Card>
 
       {showPrivateTotals ? (
         <div className="grid gap-4 sm:grid-cols-2">
