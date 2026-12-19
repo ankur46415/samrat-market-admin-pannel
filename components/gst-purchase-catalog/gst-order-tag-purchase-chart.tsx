@@ -8,13 +8,13 @@ import {
   ALL_GST_FILTER,
   ALL_ORDER_TAGS,
   DEFAULT_GST_PERCENTS,
-  availableStockByGst,
   defaultCatalogOrderTag,
   gstFilterLabel,
   gstWiseReportData,
   purchaseTotalsByCatalogGroup,
   clampIntegerMargin,
   earnedProfitAmount,
+  gstSaleCarryStock,
   maxIntegerMarginPercent,
   mrpProfitPercent,
   profitableAmount,
@@ -25,7 +25,6 @@ import {
 } from "@/lib/features/gst-purchase-catalog/models"
 import { downloadGstSaleRecordReport, downloadGstWiseSaleReport, downloadGstWiseSummaryReport } from "@/lib/features/gst-purchase-catalog/pdf-export"
 import { chartFillAt } from "@/lib/chart-colors"
-import { useProducts } from "@/hooks/use-firestore"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import {
@@ -55,10 +54,6 @@ function formatInr(n: number): string {
   return `₹${n.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`
 }
 
-function formatQty(n: number): string {
-  return n.toLocaleString("en-IN", { maximumFractionDigits: 3 })
-}
-
 function formatAxisInr(n: number): string {
   if (n >= 10_000_000) return `₹${(n / 10_000_000).toFixed(1)}Cr`
   if (n >= 100_000) return `₹${(n / 100_000).toFixed(1)}L`
@@ -73,6 +68,10 @@ export function GstOrderTagPurchaseChart({
   onSaveSaleRecordPercents,
   marginPercents = {},
   onSaveMarginPercents,
+  previousSalePercents = {},
+  onSavePreviousSalePercents,
+  previousMarginPercents = {},
+  onSavePreviousMarginPercents,
   onSelectedTagChange,
 }: {
   catalogs: GstPurchaseCatalog[]
@@ -81,9 +80,12 @@ export function GstOrderTagPurchaseChart({
   onSaveSaleRecordPercents?: (next: GstSaleRecordPercents) => Promise<void>
   marginPercents?: GstSaleRecordPercents
   onSaveMarginPercents?: (next: GstSaleRecordPercents) => Promise<void>
+  previousSalePercents?: GstSaleRecordPercents
+  onSavePreviousSalePercents?: (next: GstSaleRecordPercents) => Promise<void>
+  previousMarginPercents?: GstSaleRecordPercents
+  onSavePreviousMarginPercents?: (next: GstSaleRecordPercents) => Promise<void>
   onSelectedTagChange?: (tag: string) => void
 }) {
-  const { products, loading: stockLoading } = useProducts()
   const tags = useMemo(() => uniqueCatalogOrderTags(catalogs), [catalogs])
   const [selectedTag, setSelectedTag] = useState(() => defaultCatalogOrderTag(tags) || ALL_ORDER_TAGS)
   const [selectedGst, setSelectedGst] = useState(ALL_GST_FILTER)
@@ -91,6 +93,8 @@ export function GstOrderTagPurchaseChart({
   const [fullReportOpen, setFullReportOpen] = useState(false)
   const [salePercentDrafts, setSalePercentDrafts] = useState<Record<string, string>>({})
   const [marginDrafts, setMarginDrafts] = useState<Record<string, string>>({})
+  const [previousSalePercentDrafts, setPreviousSalePercentDrafts] = useState<Record<string, string>>({})
+  const [previousMarginDrafts, setPreviousMarginDrafts] = useState<Record<string, string>>({})
 
   useEffect(() => {
     onSelectedTagChange?.(selectedTag)
@@ -124,16 +128,6 @@ export function GstOrderTagPurchaseChart({
     [catalogs, selectedTag, gstPercents]
   )
   const gstRows = gstReport.slabs
-  const stockRows = useMemo(() => {
-    const rows = availableStockByGst(products, gstPercents)
-    if (selectedGst === ALL_GST_FILTER) return rows
-    return rows.filter((row) => row.gstKey === selectedGst)
-  }, [products, gstPercents, selectedGst])
-  const stockQtyTotal = useMemo(() => stockRows.reduce((sum, row) => sum + row.qty, 0), [stockRows])
-  const stockIncludingTotal = useMemo(() => stockRows.reduce((sum, row) => sum + row.includingGst, 0), [stockRows])
-  const stockTaxableTotal = useMemo(() => stockRows.reduce((sum, row) => sum + row.taxable, 0), [stockRows])
-  const stockGstTotal = useMemo(() => stockRows.reduce((sum, row) => sum + row.gstAmount, 0), [stockRows])
-  const stockMrpTotal = useMemo(() => stockRows.reduce((sum, row) => sum + row.mrpValue, 0), [stockRows])
 
   const rows = showGstWise ? gstRows : groupRows
   const grandTotal = useMemo(
@@ -192,6 +186,122 @@ export function GstOrderTagPurchaseChart({
     () => saleRecordRows.reduce((sum, row) => sum + row.earnedProfit, 0),
     [saleRecordRows]
   )
+  const stockRows = useMemo(
+    () => gstSaleCarryStock(catalogs, tags, gstPercents, saleRecordPercents, previousSalePercents, {
+      gstFilter: selectedGst,
+      draftTag: selectedTag,
+      salePercentDrafts,
+      previousSalePercentDrafts,
+    }),
+    [catalogs, tags, gstPercents, saleRecordPercents, previousSalePercents, salePercentDrafts, previousSalePercentDrafts, selectedTag, selectedGst]
+  )
+  const stockIncludingTotal = useMemo(() => stockRows.reduce((sum, row) => sum + row.includingGst, 0), [stockRows])
+  const stockTaxableTotal = useMemo(() => stockRows.reduce((sum, row) => sum + row.taxable, 0), [stockRows])
+  const stockGstTotal = useMemo(() => stockRows.reduce((sum, row) => sum + row.gstAmount, 0), [stockRows])
+  const stockMrpTotal = useMemo(() => stockRows.reduce((sum, row) => sum + row.mrpValue, 0), [stockRows])
+  const previousStockBaseRows = useMemo(
+    () => gstSaleCarryStock(
+      catalogs,
+      tags,
+      gstPercents,
+      saleRecordPercents,
+      previousSalePercents,
+      { untilTagExclusive: selectedTag }
+    ),
+    [catalogs, tags, selectedTag, gstPercents, saleRecordPercents, previousSalePercents]
+  )
+  const previousSaleRows = useMemo(() => {
+    const tagPercents = previousSalePercents[selectedTag] ?? {}
+    const tagMargins = previousMarginPercents[selectedTag] ?? {}
+    return previousStockBaseRows.map((row) => {
+      const drafted = Number(previousSalePercentDrafts[row.gstKey])
+      const salePercent = Number.isFinite(drafted) && drafted > 0
+        ? drafted
+        : Number(tagPercents[row.gstKey]) || 0
+      const maxMargin = maxIntegerMarginPercent(row.mrpValue, row.includingGst)
+      const draftedMargin = Number(previousMarginDrafts[row.gstKey])
+      const marginSource = Number.isFinite(draftedMargin)
+        ? draftedMargin
+        : Number(tagMargins[row.gstKey]) || 0
+      const marginPercent = clampIntegerMargin(marginSource, maxMargin)
+      const profitAmount = profitableAmount(row.includingGst, marginPercent)
+      return {
+        ...row,
+        taxable: row.includingGst,
+        saleValue: row.mrpValue,
+        salePercent,
+        saleAmount: saleAmountFromMrp(profitAmount, salePercent),
+        maxMargin,
+        marginPercent,
+        profitAmount,
+        earnedProfit: earnedProfitAmount(row.includingGst, marginPercent, salePercent),
+      }
+    })
+  }, [previousStockBaseRows, previousSalePercents, previousMarginPercents, selectedTag, previousSalePercentDrafts, previousMarginDrafts])
+  const previousIncludingTotal = useMemo(
+    () => previousSaleRows.reduce((sum, row) => sum + row.includingGst, 0),
+    [previousSaleRows]
+  )
+  const previousGstTotal = useMemo(
+    () => previousSaleRows.reduce((sum, row) => sum + row.gstAmount, 0),
+    [previousSaleRows]
+  )
+  const previousMrpTotal = useMemo(
+    () => previousSaleRows.reduce((sum, row) => sum + row.mrpValue, 0),
+    [previousSaleRows]
+  )
+  const previousProfitTotal = useMemo(
+    () => previousSaleRows.reduce((sum, row) => sum + row.profitAmount, 0),
+    [previousSaleRows]
+  )
+  const previousSaleAmountTotal = useMemo(
+    () => previousSaleRows.reduce((sum, row) => sum + row.saleAmount, 0),
+    [previousSaleRows]
+  )
+  const previousEarnedTotal = useMemo(
+    () => previousSaleRows.reduce((sum, row) => sum + row.earnedProfit, 0),
+    [previousSaleRows]
+  )
+  const finalOrderRows = useMemo(() => {
+    const map = new Map<string, {
+      gstKey: string
+      label: string
+      gstPercent: number | null
+      saleAmount: number
+      earnedProfit: number
+    }>()
+    const add = (
+      gstKey: string,
+      label: string,
+      gstPercent: number | null,
+      saleAmount: number,
+      earnedProfit: number
+    ) => {
+      const current = map.get(gstKey)
+      if (!current) {
+        map.set(gstKey, { gstKey, label, gstPercent, saleAmount, earnedProfit })
+        return
+      }
+      current.saleAmount = roundMoney(current.saleAmount + saleAmount)
+      current.earnedProfit = roundMoney(current.earnedProfit + earnedProfit)
+    }
+    previousSaleRows.forEach((row) => {
+      add(row.gstKey, row.label, row.gstPercent, row.saleAmount, row.earnedProfit)
+    })
+    saleRecordRows.forEach((row) => {
+      if (row.taxable <= 0 && row.items <= 0) return
+      add(row.gstKey, row.label, row.gstPercent, row.saleAmount, row.earnedProfit)
+    })
+    return [...map.values()].sort((a, b) => (a.gstPercent ?? 999) - (b.gstPercent ?? 999))
+  }, [previousSaleRows, saleRecordRows])
+  const finalSaleTotal = useMemo(
+    () => finalOrderRows.reduce((sum, row) => sum + row.saleAmount, 0),
+    [finalOrderRows]
+  )
+  const finalEarnedTotal = useMemo(
+    () => finalOrderRows.reduce((sum, row) => sum + row.earnedProfit, 0),
+    [finalOrderRows]
+  )
 
   useEffect(() => {
     const tagPercents = saleRecordPercents[selectedTag] ?? {}
@@ -217,6 +327,31 @@ export function GstOrderTagPurchaseChart({
     })
     setMarginDrafts(next)
   }, [selectedTag, marginPercents, gstRows])
+
+  useEffect(() => {
+    const tagPercents = previousSalePercents[selectedTag] ?? {}
+    const next: Record<string, string> = {}
+    previousStockBaseRows.forEach((row) => {
+      const n = Number(tagPercents[row.gstKey]) || 0
+      next[row.gstKey] = n ? String(n) : ""
+    })
+    setPreviousSalePercentDrafts(next)
+  }, [selectedTag, previousSalePercents, previousStockBaseRows])
+
+  useEffect(() => {
+    const tagMargins = previousMarginPercents[selectedTag] ?? {}
+    const next: Record<string, string> = {}
+    previousStockBaseRows.forEach((row) => {
+      const maxMargin = maxIntegerMarginPercent(row.mrpValue, row.includingGst)
+      const saved = tagMargins[row.gstKey]
+      if (saved == null || saved === "") {
+        next[row.gstKey] = ""
+      } else {
+        next[row.gstKey] = String(clampIntegerMargin(Number(saved), maxMargin))
+      }
+    })
+    setPreviousMarginDrafts(next)
+  }, [selectedTag, previousMarginPercents, previousStockBaseRows])
   const itemCount = showGstWise
     ? gstReport.lines.length
     : groupRows.reduce((sum, row) => sum + row.items, 0)
@@ -238,7 +373,9 @@ export function GstOrderTagPurchaseChart({
           selectedTag,
           gstPercents,
           saleRecordPercents,
-          marginPercents
+          marginPercents,
+          previousSalePercents,
+          previousMarginPercents
         )
       } else {
         await downloadGstWiseSaleReport(catalogs, selectedTag, gstPercents, fullDetail ?? "products")
@@ -284,6 +421,44 @@ export function GstOrderTagPurchaseChart({
       next[selectedTag][gstKey] = percent
     }
     void onSaveMarginPercents?.(next)
+  }
+
+  const commitPreviousSalePercent = (gstKey: string, raw: string) => {
+    const n = Number(raw)
+    const percent = Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 0
+    const next: GstSaleRecordPercents = {
+      ...previousSalePercents,
+      [selectedTag]: {
+        ...(previousSalePercents[selectedTag] ?? {}),
+      },
+    }
+    if (percent > 0) {
+      next[selectedTag][gstKey] = percent
+    } else {
+      delete next[selectedTag][gstKey]
+      if (Object.keys(next[selectedTag]).length === 0) delete next[selectedTag]
+    }
+    void onSavePreviousSalePercents?.(next)
+  }
+
+  const commitPreviousMarginPercent = (gstKey: string, raw: string, maxMargin: number) => {
+    const trimmed = raw.trim()
+    const next: GstSaleRecordPercents = {
+      ...previousMarginPercents,
+      [selectedTag]: {
+        ...(previousMarginPercents[selectedTag] ?? {}),
+      },
+    }
+    if (trimmed === "") {
+      setPreviousMarginDrafts((prev) => ({ ...prev, [gstKey]: "" }))
+      delete next[selectedTag][gstKey]
+      if (Object.keys(next[selectedTag]).length === 0) delete next[selectedTag]
+    } else {
+      const percent = clampIntegerMargin(Number(trimmed), maxMargin)
+      setPreviousMarginDrafts((prev) => ({ ...prev, [gstKey]: String(percent) }))
+      next[selectedTag][gstKey] = percent
+    }
+    void onSavePreviousMarginPercents?.(next)
   }
 
   return (
@@ -585,14 +760,13 @@ export function GstOrderTagPurchaseChart({
           Available stock
         </CardTitle>
         <CardDescription>
-          Current stock on hand. Including GST is cost × stock, Taxable is that amount minus GST, and MRP is MRP × stock. Items with no GST % saved are listed under No GST.
+          Remaining stock after GST sale for every order tag. Each month first sells previous stock, then keeps 100 minus its Sale %. A month with no Sale % still counts as unsold.
         </CardDescription>
       </CardHeader>
       <CardContent>
-        {stockLoading && products.length === 0 ? (
+        {stockRows.length === 0 ? (
           <div className="flex h-24 items-center justify-center text-sm text-slate-400">
-            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            Loading stock…
+            No remaining stock.
           </div>
         ) : (
           <div className="overflow-x-auto rounded-xl border border-slate-100">
@@ -600,9 +774,8 @@ export function GstOrderTagPurchaseChart({
               <thead className="bg-slate-50">
                 <tr className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                   <th className="px-3 py-2">GST</th>
-                  <th className="px-3 py-2 text-right">Products</th>
-                  <th className="px-3 py-2 text-right">Stock</th>
-                  <th className="px-3 py-2 text-right">Including GST</th>
+                  <th className="px-3 py-2 text-right">Remaining %</th>
+                  <th className="px-3 py-2 text-right">GST Purchase</th>
                   <th className="px-3 py-2 text-right">Taxable</th>
                   <th className="px-3 py-2 text-right">GST Amt</th>
                   <th className="px-3 py-2 text-right">MRP</th>
@@ -617,8 +790,7 @@ export function GstOrderTagPurchaseChart({
                         {row.label}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-right tabular-nums text-slate-600">{row.items}</td>
-                    <td className="px-3 py-2 text-right tabular-nums text-slate-800">{formatQty(row.qty)}</td>
+                    <td className="px-3 py-2 text-right tabular-nums text-slate-800">{row.remainingPercent}%</td>
                     <td className="px-3 py-2 text-right font-bold tabular-nums text-slate-900">{formatInr(row.includingGst)}</td>
                     <td className="px-3 py-2 text-right tabular-nums text-teal-800">{formatInr(row.taxable)}</td>
                     <td className="px-3 py-2 text-right tabular-nums text-slate-600">{formatInr(row.gstAmount)}</td>
@@ -629,10 +801,7 @@ export function GstOrderTagPurchaseChart({
               <tfoot>
                 <tr className="border-t border-slate-200 bg-emerald-50/70">
                   <td className="px-3 py-2 font-bold text-emerald-900">Total</td>
-                  <td className="px-3 py-2 text-right font-bold tabular-nums text-emerald-900">
-                    {stockRows.reduce((sum, row) => sum + row.items, 0)}
-                  </td>
-                  <td className="px-3 py-2 text-right font-bold tabular-nums text-emerald-900">{formatQty(stockQtyTotal)}</td>
+                  <td className="px-3 py-2 text-right font-bold tabular-nums text-emerald-900"></td>
                   <td className="px-3 py-2 text-right font-bold tabular-nums text-emerald-900">{formatInr(stockIncludingTotal)}</td>
                   <td className="px-3 py-2 text-right font-bold tabular-nums text-emerald-900">{formatInr(stockTaxableTotal)}</td>
                   <td className="px-3 py-2 text-right font-bold tabular-nums text-emerald-900">{formatInr(stockGstTotal)}</td>
@@ -654,7 +823,7 @@ export function GstOrderTagPurchaseChart({
               GST Sale record
             </CardTitle>
             <CardDescription>
-              Same GST summary as above. Enter Sale % — MRP Sale is that percent of Profitable Amount. Earned Profit is the margin on that sold share.
+              Previous stock and Current purchase use the same columns. Enter Margin % and Sale % on each. Final order adds only MRP Sale and Earned Profit.
             </CardDescription>
           </div>
           <Button
@@ -667,13 +836,129 @@ export function GstOrderTagPurchaseChart({
             GST Sale PDF
           </Button>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-6">
+          <div className="space-y-2">
+            <div>
+              <p className="text-sm font-bold text-slate-800">Previous stock</p>
+              <p className="text-xs text-slate-500">
+                Leftover from order tags before {tagLabel}. Enter Margin % and Sale % the same way as current purchase.
+              </p>
+            </div>
+            {previousSaleRows.length === 0 ? (
+              <div className="flex h-20 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/60 text-sm text-slate-400">
+                No previous stock.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-slate-100">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-50">
+                    <tr className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      <th className="px-3 py-2">GST</th>
+                      <th className="px-3 py-2 text-right">GST Purchase</th>
+                      <th className="px-3 py-2 text-right">GST Amt</th>
+                      <th className="px-3 py-2 text-right">MRP Value</th>
+                      <th className="px-3 py-2 text-right">MRP Profit %</th>
+                      <th className="px-3 py-2 text-right">Margin %</th>
+                      <th className="px-3 py-2 text-right">Profitable Amount</th>
+                      <th className="px-3 py-2 text-right">Sale %</th>
+                      <th className="px-3 py-2 text-right">MRP Sale</th>
+                      <th className="px-3 py-2 text-right">Earned Profit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {previousSaleRows.map((row, index) => (
+                      <tr key={row.gstKey} className="border-t border-slate-100">
+                        <td className="px-3 py-2">
+                          <span className="flex items-center gap-2 font-medium text-slate-800">
+                            <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: chartFillAt(index) }} />
+                            {row.label}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-right font-bold tabular-nums text-slate-900">{formatInr(row.includingGst)}</td>
+                        <td className="px-3 py-2 text-right tabular-nums text-slate-600">{formatInr(row.gstAmount)}</td>
+                        <td className="px-3 py-2 text-right tabular-nums text-sky-800">{formatInr(row.mrpValue)}</td>
+                        <td className="px-3 py-2 text-right tabular-nums text-slate-700">{formatProfitPercent(row.mrpValue, row.includingGst)}</td>
+                        <td className="px-3 py-2 text-right">
+                          <Input
+                            type="number"
+                            min={0}
+                            max={row.maxMargin}
+                            step={1}
+                            inputMode="numeric"
+                            disabled={row.maxMargin < 1}
+                            title={row.maxMargin < 1 ? "No MRP profit on this slab" : `Maximum ${row.maxMargin}%`}
+                            className="ml-auto h-8 w-20 text-right"
+                            placeholder="0"
+                            value={previousMarginDrafts[row.gstKey] ?? ""}
+                            onChange={(e) => {
+                              const digits = e.target.value.replace(/[^\d]/g, "")
+                              const next = digits === ""
+                                ? ""
+                                : String(Math.min(row.maxMargin, Number(digits)))
+                              setPreviousMarginDrafts((prev) => ({ ...prev, [row.gstKey]: next }))
+                            }}
+                            onBlur={(e) => commitPreviousMarginPercent(row.gstKey, e.target.value, row.maxMargin)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") e.currentTarget.blur()
+                            }}
+                          />
+                        </td>
+                        <td className="px-3 py-2 text-right font-bold tabular-nums text-emerald-800">{formatInr(row.profitAmount)}</td>
+                        <td className="px-3 py-2 text-right">
+                          <Input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step="0.01"
+                            className="ml-auto h-8 w-20 text-right"
+                            placeholder="0"
+                            value={previousSalePercentDrafts[row.gstKey] ?? ""}
+                            onChange={(e) =>
+                              setPreviousSalePercentDrafts((prev) => ({ ...prev, [row.gstKey]: e.target.value }))
+                            }
+                            onBlur={(e) => commitPreviousSalePercent(row.gstKey, e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") e.currentTarget.blur()
+                            }}
+                          />
+                        </td>
+                        <td className="px-3 py-2 text-right font-black tabular-nums text-teal-800">{formatInr(row.saleAmount)}</td>
+                        <td className="px-3 py-2 text-right font-bold tabular-nums text-amber-800">{formatInr(row.earnedProfit)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t-2 border-slate-200 bg-slate-50 font-bold">
+                      <td className="px-3 py-2">Total</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{formatInr(previousIncludingTotal)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{formatInr(previousGstTotal)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{formatInr(previousMrpTotal)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{formatProfitPercent(previousMrpTotal, previousIncludingTotal)}</td>
+                      <td className="px-3 py-2" />
+                      <td className="px-3 py-2 text-right tabular-nums text-emerald-800">{formatInr(previousProfitTotal)}</td>
+                      <td className="px-3 py-2" />
+                      <td className="px-3 py-2 text-right tabular-nums text-teal-800">{formatInr(previousSaleAmountTotal)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums text-amber-800">{formatInr(previousEarnedTotal)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div>
+              <p className="text-sm font-bold text-slate-800">Current purchase</p>
+              <p className="text-xs text-slate-500">
+                Same GST summary as above. Enter Sale % — MRP Sale is that percent of Profitable Amount. Earned Profit is the margin on that sold share.
+              </p>
+            </div>
           <div className="overflow-x-auto rounded-xl border border-slate-100">
             <table className="w-full text-left text-sm">
               <thead className="bg-slate-50">
                 <tr className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                   <th className="px-3 py-2">GST</th>
-                  <th className="px-3 py-2 text-right">Taxable</th>
+                  <th className="px-3 py-2 text-right">GST Purchase</th>
                   <th className="px-3 py-2 text-right">GST Amt</th>
                   <th className="px-3 py-2 text-right">MRP Value</th>
                   <th className="px-3 py-2 text-right">MRP Profit %</th>
@@ -775,6 +1060,54 @@ export function GstOrderTagPurchaseChart({
                 </tr>
               </tfoot>
             </table>
+          </div>
+          </div>
+
+          <div className="space-y-2">
+            <div>
+              <p className="text-sm font-bold text-slate-800">Final order</p>
+              <p className="text-xs text-slate-500">
+                MRP Sale and Earned Profit from previous stock plus current purchase for {tagLabel}.
+              </p>
+            </div>
+            {finalOrderRows.length === 0 ? (
+              <div className="flex h-20 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/60 text-sm text-slate-400">
+                No final order.
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-slate-100">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-slate-50">
+                    <tr className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      <th className="px-3 py-2">GST</th>
+                      <th className="px-3 py-2 text-right">MRP Sale</th>
+                      <th className="px-3 py-2 text-right">Earned Profit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {finalOrderRows.map((row, index) => (
+                      <tr key={row.gstKey} className="border-t border-slate-100">
+                        <td className="px-3 py-2">
+                          <span className="flex items-center gap-2 font-medium text-slate-800">
+                            <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: chartFillAt(index) }} />
+                            {row.label}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-right font-black tabular-nums text-teal-800">{formatInr(row.saleAmount)}</td>
+                        <td className="px-3 py-2 text-right font-bold tabular-nums text-amber-800">{formatInr(row.earnedProfit)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border-t-2 border-slate-200 bg-slate-50 font-bold">
+                      <td className="px-3 py-2">Total</td>
+                      <td className="px-3 py-2 text-right tabular-nums text-teal-800">{formatInr(finalSaleTotal)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums text-amber-800">{formatInr(finalEarnedTotal)}</td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            )}
           </div>
         </CardContent>
       </Card>

@@ -2782,6 +2782,10 @@ export function GstPurchaseCatalogDashboard() {
     updateGstSaleRecordPercents,
     gstSaleRecordMarginPercents,
     updateGstSaleRecordMarginPercents,
+    gstSaleRecordPreviousPercents,
+    updateGstSaleRecordPreviousPercents,
+    gstSaleRecordPreviousMarginPercents,
+    updateGstSaleRecordPreviousMarginPercents,
   } = useGstPurchaseCatalog()
 
   const [selectedCatalog, setSelectedCatalog] = useState<GstPurchaseCatalog | null>(null)
@@ -2896,6 +2900,10 @@ export function GstPurchaseCatalogDashboard() {
         onSaveSaleRecordPercents={updateGstSaleRecordPercents}
         marginPercents={gstSaleRecordMarginPercents}
         onSaveMarginPercents={updateGstSaleRecordMarginPercents}
+        previousSalePercents={gstSaleRecordPreviousPercents}
+        onSavePreviousSalePercents={updateGstSaleRecordPreviousPercents}
+        previousMarginPercents={gstSaleRecordPreviousMarginPercents}
+        onSavePreviousMarginPercents={updateGstSaleRecordPreviousMarginPercents}
       />
 
       <SaleMarginPercentsCard percents={saleMarginPercents} onSave={updateSaleMarginPercents} canEdit={canEdit} />

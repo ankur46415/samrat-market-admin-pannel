@@ -16,6 +16,10 @@ import {
   saveGstSaleRecordPercents,
   subscribeGstSaleRecordMarginPercents,
   saveGstSaleRecordMarginPercents,
+  subscribeGstSaleRecordPreviousPercents,
+  saveGstSaleRecordPreviousPercents,
+  subscribeGstSaleRecordPreviousMarginPercents,
+  saveGstSaleRecordPreviousMarginPercents,
 } from "@/lib/features/gst-purchase-catalog/service"
 
 export type CatalogSyncStatus = "connecting" | "synced" | "error" | "offline"
@@ -28,6 +32,8 @@ export function useGstPurchaseCatalog() {
   const [saleMarginPercents, setSaleMarginPercents] = useState<number[]>([...DEFAULT_SALE_MARGIN_PERCENTS])
   const [gstSaleRecordPercents, setGstSaleRecordPercents] = useState<GstSaleRecordPercents>({})
   const [gstSaleRecordMarginPercents, setGstSaleRecordMarginPercents] = useState<GstSaleRecordPercents>({})
+  const [gstSaleRecordPreviousPercents, setGstSaleRecordPreviousPercents] = useState<GstSaleRecordPercents>({})
+  const [gstSaleRecordPreviousMarginPercents, setGstSaleRecordPreviousMarginPercents] = useState<GstSaleRecordPercents>({})
 
   useEffect(() => {
     setSyncStatus("connecting")
@@ -65,6 +71,16 @@ export function useGstPurchaseCatalog() {
     return () => unsub()
   }, [])
 
+  useEffect(() => {
+    const unsub = subscribeGstSaleRecordPreviousPercents(setGstSaleRecordPreviousPercents)
+    return () => unsub()
+  }, [])
+
+  useEffect(() => {
+    const unsub = subscribeGstSaleRecordPreviousMarginPercents(setGstSaleRecordPreviousMarginPercents)
+    return () => unsub()
+  }, [])
+
   const updateGstPercents = useCallback(async (next: number[]) => {
     await saveGstPercents(next)
   }, [])
@@ -79,6 +95,14 @@ export function useGstPurchaseCatalog() {
 
   const updateGstSaleRecordMarginPercents = useCallback(async (next: GstSaleRecordPercents) => {
     await saveGstSaleRecordMarginPercents(next)
+  }, [])
+
+  const updateGstSaleRecordPreviousPercents = useCallback(async (next: GstSaleRecordPercents) => {
+    await saveGstSaleRecordPreviousPercents(next)
+  }, [])
+
+  const updateGstSaleRecordPreviousMarginPercents = useCallback(async (next: GstSaleRecordPercents) => {
+    await saveGstSaleRecordPreviousMarginPercents(next)
   }, [])
 
   const createCatalog = useCallback(
@@ -124,5 +148,9 @@ export function useGstPurchaseCatalog() {
     updateGstSaleRecordPercents,
     gstSaleRecordMarginPercents,
     updateGstSaleRecordMarginPercents,
+    gstSaleRecordPreviousPercents,
+    updateGstSaleRecordPreviousPercents,
+    gstSaleRecordPreviousMarginPercents,
+    updateGstSaleRecordPreviousMarginPercents,
   }
 }

@@ -531,6 +531,230 @@ export function gstWiseReportData(
   return { slabs, lines }
 }
 
+export interface RemainingGstSaleStockRow {
+  gstKey: string
+  label: string
+  gstPercent: number | null
+  remainingPercent: number
+  includingGst: number
+  taxable: number
+  gstAmount: number
+  mrpValue: number
+}
+
+/** Order tags older than the selected month. Newest-first tag lists keep later entries older. */
+export function previousCatalogOrderTags(tags: string[], selectedTag: string): string[] {
+  if (!selectedTag || selectedTag === ALL_ORDER_TAGS) return []
+  const selectedKey = parseOrderTagSortKey(selectedTag)
+  if (selectedKey != null) {
+    return tags.filter((tag) => {
+      const key = parseOrderTagSortKey(tag)
+      return key != null && key < selectedKey
+    })
+  }
+  const index = tags.indexOf(selectedTag)
+  if (index < 0) return []
+  return tags.slice(index + 1)
+}
+
+function chronologicalCatalogOrderTags(tags: string[]): string[] {
+  return [...tags].sort((a, b) => {
+    if (a === "NA" && b !== "NA") return 1
+    if (b === "NA" && a !== "NA") return -1
+    const ka = parseOrderTagSortKey(a)
+    const kb = parseOrderTagSortKey(b)
+    if (ka != null && kb != null && ka !== kb) return ka - kb
+    if (ka != null && kb == null) return -1
+    if (kb != null && ka == null) return 1
+    return a.localeCompare(b, undefined, { sensitivity: "base", numeric: true })
+  })
+}
+
+function draftedSalePercent(
+  saved: number,
+  tag: string,
+  gstKey: string,
+  draftTag?: string,
+  drafts?: Record<string, string>
+): number {
+  let salePercent = saved
+  if (draftTag && tag === draftTag) {
+    const drafted = drafts?.[gstKey]
+    const n = Number(drafted)
+    if (drafted != null && drafted !== "" && Number.isFinite(n)) salePercent = n
+  }
+  return salePercent
+}
+
+function remainingShare(salePercent: number): number {
+  return Math.max(0, Math.min(100, 100 - salePercent)) / 100
+}
+
+function isOlderOrderTag(tag: string, selectedTag: string): boolean {
+  if (!selectedTag || selectedTag === ALL_ORDER_TAGS) return false
+  const selectedKey = parseOrderTagSortKey(selectedTag)
+  const key = parseOrderTagSortKey(tag)
+  if (selectedKey != null) return key != null && key < selectedKey
+  return false
+}
+
+type CarryStockRow = {
+  gstKey: string
+  label: string
+  gstPercent: number | null
+  purchase: number
+  includingGst: number
+  gstAmount: number
+  mrpValue: number
+}
+
+function carryRowsFromMap(totals: Map<string, CarryStockRow>): RemainingGstSaleStockRow[] {
+  return [...totals.values()]
+    .filter((row) => row.includingGst > 0)
+    .sort((a, b) => (a.gstPercent ?? 999) - (b.gstPercent ?? 999))
+    .map((row) => ({
+      gstKey: row.gstKey,
+      label: row.label,
+      gstPercent: row.gstPercent,
+      remainingPercent: row.purchase > 0 ? roundMoney((row.includingGst / row.purchase) * 100) : 0,
+      includingGst: row.includingGst,
+      gstAmount: row.gstAmount,
+      taxable: roundMoney(row.includingGst - row.gstAmount),
+      mrpValue: row.mrpValue,
+    }))
+}
+
+/**
+ * Carry leftover GST stock oldest month to newest.
+ * Each month first sells its previous stock, then keeps 100 minus that month's Sale %.
+ */
+export function gstSaleCarryStock(
+  catalogs: GstPurchaseCatalog[],
+  tags: string[],
+  configuredPercents: number[] = DEFAULT_GST_PERCENTS,
+  saleRecordPercents: GstSaleRecordPercents = {},
+  previousSalePercents: GstSaleRecordPercents = {},
+  options?: {
+    gstFilter?: string
+    untilTagExclusive?: string
+    draftTag?: string
+    salePercentDrafts?: Record<string, string>
+    previousSalePercentDrafts?: Record<string, string>
+  }
+): RemainingGstSaleStockRow[] {
+  const gstFilter = options?.gstFilter ?? ALL_GST_FILTER
+  const totals = new Map<string, CarryStockRow>()
+  const untilTag = options?.untilTagExclusive
+
+  for (const tag of chronologicalCatalogOrderTags(tags)) {
+    if (untilTag && !isOlderOrderTag(tag, untilTag)) continue
+
+    for (const [gstKey, row] of totals) {
+      const saved = Number(previousSalePercents[tag]?.[gstKey]) || 0
+      const salePercent = draftedSalePercent(
+        saved,
+        tag,
+        gstKey,
+        options?.draftTag,
+        options?.previousSalePercentDrafts
+      )
+      const share = remainingShare(salePercent)
+      row.includingGst = roundMoney(row.includingGst * share)
+      row.gstAmount = roundMoney(row.gstAmount * share)
+      row.mrpValue = roundMoney(row.mrpValue * share)
+      if (row.includingGst <= 0) totals.delete(gstKey)
+    }
+
+    const tagPercents = saleRecordPercents[tag] ?? {}
+    const { slabs } = gstWiseReportData(catalogs, tag, configuredPercents)
+    for (const row of slabs) {
+      if (gstFilter !== ALL_GST_FILTER && row.gstKey !== gstFilter) continue
+      if (row.taxable <= 0) continue
+      const saved = Number(tagPercents[row.gstKey]) || 0
+      const salePercent = draftedSalePercent(
+        saved,
+        tag,
+        row.gstKey,
+        options?.draftTag,
+        options?.salePercentDrafts
+      )
+      const share = remainingShare(salePercent)
+      if (share <= 0) continue
+      const current = totals.get(row.gstKey) ?? {
+        gstKey: row.gstKey,
+        label: row.label,
+        gstPercent: row.gstPercent,
+        purchase: 0,
+        includingGst: 0,
+        gstAmount: 0,
+        mrpValue: 0,
+      }
+      current.purchase = roundMoney(current.purchase + row.taxable)
+      current.includingGst = roundMoney(current.includingGst + row.taxable * share)
+      current.gstAmount = roundMoney(current.gstAmount + row.gstAmount * share)
+      current.mrpValue = roundMoney(current.mrpValue + row.saleValue * share)
+      totals.set(row.gstKey, current)
+    }
+  }
+
+  return carryRowsFromMap(totals)
+}
+
+/**
+ * Unsold GST purchase after each tag's Sale %.
+ * Remaining is 100 minus Sale %. A tag with no Sale % still counts as unsold.
+ */
+export function remainingGstSaleStock(
+  catalogs: GstPurchaseCatalog[],
+  tags: string[],
+  configuredPercents: number[] = DEFAULT_GST_PERCENTS,
+  saleRecordPercents: GstSaleRecordPercents = {},
+  options?: {
+    gstFilter?: string
+    draftTag?: string
+    salePercentDrafts?: Record<string, string>
+  }
+): RemainingGstSaleStockRow[] {
+  return gstSaleCarryStock(catalogs, tags, configuredPercents, saleRecordPercents, {}, options)
+}
+
+/** Current month GST purchase plus previous remaining stock, by GST slab. */
+export function combinePreviousStockWithCurrentPurchase(
+  currentSlabs: GstWisePurchaseRow[],
+  previousStock: RemainingGstSaleStockRow[]
+): GstWisePurchaseRow[] {
+  const map = new Map<string, GstWisePurchaseRow>()
+  for (const row of currentSlabs) {
+    if (row.taxable <= 0 && row.items <= 0) continue
+    map.set(row.gstKey, { ...row })
+  }
+  for (const prev of previousStock) {
+    const current = map.get(prev.gstKey)
+    if (!current) {
+      map.set(prev.gstKey, {
+        gstKey: prev.gstKey,
+        label: prev.label,
+        gstPercent: prev.gstPercent,
+        items: 0,
+        taxable: prev.includingGst,
+        gstAmount: prev.gstAmount,
+        total: roundMoney(prev.includingGst + prev.gstAmount),
+        saleValue: prev.mrpValue,
+      })
+      continue
+    }
+    current.taxable = roundMoney(current.taxable + prev.includingGst)
+    current.gstAmount = roundMoney(current.gstAmount + prev.gstAmount)
+    current.total = roundMoney(current.taxable + current.gstAmount)
+    current.saleValue = roundMoney(current.saleValue + prev.mrpValue)
+  }
+  return [...map.values()].sort((a, b) => {
+    if (a.gstKey === NO_GST_FILTER) return 1
+    if (b.gstKey === NO_GST_FILTER) return -1
+    return (a.gstPercent ?? 0) - (b.gstPercent ?? 0)
+  })
+}
+
 export interface AvailableStockGstInput {
   id?: string
   name: string

@@ -259,3 +259,65 @@ export async function saveGstSaleRecordMarginPercents(percentsByTag: GstSaleReco
     { merge: true }
   )
 }
+
+export function subscribeGstSaleRecordPreviousPercents(
+  onData: (percents: GstSaleRecordPercents) => void,
+  onError?: (error: Error) => void
+) {
+  return onSnapshot(
+    doc(db, col(SETTINGS_COL), SALE_RECORD_DOC),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({})
+        return
+      }
+      onData(normalizeGstSaleRecordPercents(snap.data()?.previousPercentsByTag))
+    },
+    (err) => {
+      console.error("GST sale record previous percents subscribe error:", err)
+      onError?.(err)
+    }
+  )
+}
+
+export async function saveGstSaleRecordPreviousPercents(percentsByTag: GstSaleRecordPercents): Promise<void> {
+  await setDoc(
+    doc(db, col(SETTINGS_COL), SALE_RECORD_DOC),
+    {
+      previousPercentsByTag: normalizeGstSaleRecordPercents(percentsByTag),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  )
+}
+
+export function subscribeGstSaleRecordPreviousMarginPercents(
+  onData: (percents: GstSaleRecordPercents) => void,
+  onError?: (error: Error) => void
+) {
+  return onSnapshot(
+    doc(db, col(SETTINGS_COL), SALE_RECORD_DOC),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({})
+        return
+      }
+      onData(normalizeGstSaleRecordPercents(snap.data()?.previousMarginPercentsByTag))
+    },
+    (err) => {
+      console.error("GST sale record previous margin percents subscribe error:", err)
+      onError?.(err)
+    }
+  )
+}
+
+export async function saveGstSaleRecordPreviousMarginPercents(percentsByTag: GstSaleRecordPercents): Promise<void> {
+  await setDoc(
+    doc(db, col(SETTINGS_COL), SALE_RECORD_DOC),
+    {
+      previousMarginPercentsByTag: normalizeGstSaleRecordPercents(percentsByTag),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  )
+}

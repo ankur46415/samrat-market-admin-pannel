@@ -12,10 +12,12 @@ import {
   gstWiseReportData,
   clampIntegerMargin,
   earnedProfitAmount,
+  gstSaleCarryStock,
   maxIntegerMarginPercent,
   mrpProfitPercent,
   profitableAmount,
   saleAmountFromMrp,
+  uniqueCatalogOrderTags,
   ALL_ORDER_TAGS,
   NO_ORDER_ID,
   priceWithGst,
@@ -561,7 +563,9 @@ export async function downloadGstSaleRecordReport(
   orderTag: string,
   configuredPercents: number[],
   salePercentsByTag: GstSaleRecordPercents,
-  marginPercentsByTag: GstSaleRecordPercents = {}
+  marginPercentsByTag: GstSaleRecordPercents = {},
+  previousSalePercentsByTag: GstSaleRecordPercents = {},
+  previousMarginPercentsByTag: GstSaleRecordPercents = {}
 ): Promise<void> {
   const { slabs, lines } = gstWiseReportData(catalogs, orderTag, configuredPercents)
   const tagPercents = salePercentsByTag[orderTag] ?? {}
@@ -607,7 +611,7 @@ export async function downloadGstSaleRecordReport(
     startY: 49,
     head: [[
       "GST",
-      "Taxable",
+      "GST Purchase",
       "GST Amt",
       "MRP Value",
       "MRP Profit %",
@@ -654,6 +658,180 @@ export async function downloadGstSaleRecordReport(
       7: { halign: "center" },
       8: { halign: "right" },
       9: { halign: "right" },
+    },
+    alternateRowStyles: { fillColor: [248, 248, 250] },
+    margin: { left: 14, right: 14 },
+  })
+
+  const tags = uniqueCatalogOrderTags(catalogs)
+  const previousStock = gstSaleCarryStock(
+    catalogs,
+    tags,
+    configuredPercents,
+    salePercentsByTag,
+    previousSalePercentsByTag,
+    { untilTagExclusive: orderTag }
+  )
+  const previousTagPercents = previousSalePercentsByTag[orderTag] ?? {}
+  const previousTagMargins = previousMarginPercentsByTag[orderTag] ?? {}
+  const previousRows = previousStock.map((row) => {
+    const salePercent = Number(previousTagPercents[row.gstKey]) || 0
+    const maxMargin = maxIntegerMarginPercent(row.mrpValue, row.includingGst)
+    const marginPercent = clampIntegerMargin(Number(previousTagMargins[row.gstKey]) || 0, maxMargin)
+    const profitAmount = profitableAmount(row.includingGst, marginPercent)
+    return {
+      ...row,
+      salePercent,
+      saleAmount: saleAmountFromMrp(profitAmount, salePercent),
+      marginPercent,
+      profitAmount,
+      earnedProfit: earnedProfitAmount(row.includingGst, marginPercent, salePercent),
+    }
+  })
+  const previousIncluding = roundMoney(previousRows.reduce((sum, row) => sum + row.includingGst, 0))
+  const previousGst = roundMoney(previousRows.reduce((sum, row) => sum + row.gstAmount, 0))
+  const previousMrp = roundMoney(previousRows.reduce((sum, row) => sum + row.mrpValue, 0))
+  const previousProfit = roundMoney(previousRows.reduce((sum, row) => sum + row.profitAmount, 0))
+  const previousSale = roundMoney(previousRows.reduce((sum, row) => sum + row.saleAmount, 0))
+  const previousEarned = roundMoney(previousRows.reduce((sum, row) => sum + row.earnedProfit, 0))
+  const finalMap = new Map<string, {
+    gstKey: string
+    label: string
+    saleAmount: number
+    earnedProfit: number
+  }>()
+  const addFinal = (
+    gstKey: string,
+    label: string,
+    saleAmount: number,
+    earnedProfit: number
+  ) => {
+    const current = finalMap.get(gstKey)
+    if (!current) {
+      finalMap.set(gstKey, { gstKey, label, saleAmount, earnedProfit })
+      return
+    }
+    current.saleAmount = roundMoney(current.saleAmount + saleAmount)
+    current.earnedProfit = roundMoney(current.earnedProfit + earnedProfit)
+  }
+  previousRows.forEach((row) => {
+    addFinal(row.gstKey, row.label, row.saleAmount, row.earnedProfit)
+  })
+  rows.forEach((row) => {
+    if (row.taxable <= 0 && row.items <= 0) return
+    addFinal(row.gstKey, row.label, row.saleAmount, row.earnedProfit)
+  })
+  const finalRows = [...finalMap.values()]
+  const finalSale = roundMoney(finalRows.reduce((sum, row) => sum + row.saleAmount, 0))
+  const finalEarned = roundMoney(finalRows.reduce((sum, row) => sum + row.earnedProfit, 0))
+
+  const pageH = doc.internal.pageSize.getHeight()
+  const sectionY = (needed = 28) => {
+    const y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 12
+    if (y > pageH - needed) {
+      doc.addPage()
+      return 20
+    }
+    return y
+  }
+
+  let y = sectionY()
+  doc.setFontSize(11)
+  doc.setFont("helvetica", "bold")
+  doc.setTextColor(39, 39, 42)
+  doc.text("Previous stock", 14, y)
+  doc.setFont("helvetica", "normal")
+  doc.setFontSize(8)
+  doc.setTextColor(120)
+  doc.text(pdfSafe(`Leftover from order tags before ${orderTag === ALL_ORDER_TAGS ? "all order tags" : orderTag}. Margin % and Sale % are entered on previous stock.`), 14, y + 5)
+
+  autoTable(doc, {
+    startY: y + 8,
+    head: [[
+      "GST",
+      "GST Purchase",
+      "GST Amt",
+      "MRP Value",
+      "MRP Profit %",
+      "Margin %",
+      "Profitable Amount",
+      "Sale %",
+      "MRP Sale",
+      "Earned Profit",
+    ]],
+    body: previousRows.length === 0
+      ? [["—", "No previous stock", "", "", "", "", "", "", "", ""]]
+      : previousRows.map((row) => [
+          pdfSafe(row.label),
+          formatPdfPrice(row.includingGst),
+          formatPdfPrice(row.gstAmount),
+          formatPdfPrice(row.mrpValue),
+          formatPdfProfitPercent(row.mrpValue, row.includingGst),
+          `${row.marginPercent}%`,
+          formatPdfPrice(row.profitAmount),
+          row.salePercent ? `${row.salePercent}%` : "—",
+          formatPdfPrice(row.saleAmount),
+          formatPdfPrice(row.earnedProfit),
+        ]),
+    foot: previousRows.length === 0 ? undefined : [[
+      "Total",
+      formatPdfPrice(previousIncluding),
+      formatPdfPrice(previousGst),
+      formatPdfPrice(previousMrp),
+      formatPdfProfitPercent(previousMrp, previousIncluding),
+      "",
+      formatPdfPrice(previousProfit),
+      "",
+      formatPdfPrice(previousSale),
+      formatPdfPrice(previousEarned),
+    ]],
+    styles: { fontSize: 8, cellPadding: 2, lineColor: [220, 220, 220], lineWidth: 0.2 },
+    headStyles: { fillColor: [5, 150, 105], textColor: 255, fontStyle: "bold", fontSize: 8 },
+    footStyles: { fillColor: [236, 253, 245], textColor: [6, 95, 70], fontStyle: "bold", fontSize: 8 },
+    columnStyles: {
+      1: { halign: "right" },
+      2: { halign: "right" },
+      3: { halign: "right" },
+      4: { halign: "right" },
+      5: { halign: "right" },
+      6: { halign: "right" },
+      7: { halign: "center" },
+      8: { halign: "right" },
+      9: { halign: "right" },
+    },
+    alternateRowStyles: { fillColor: [248, 248, 250] },
+    margin: { left: 14, right: 14 },
+  })
+
+  y = sectionY()
+  doc.setFontSize(11)
+  doc.setFont("helvetica", "bold")
+  doc.setTextColor(39, 39, 42)
+  doc.text("Final order", 14, y)
+  doc.setFont("helvetica", "normal")
+  doc.setFontSize(8)
+  doc.setTextColor(120)
+  doc.text("MRP Sale and Earned Profit from previous stock plus current purchase.", 14, y + 5)
+
+  autoTable(doc, {
+    startY: y + 8,
+    head: [["GST", "MRP Sale", "Earned Profit"]],
+    body: finalRows.map((row) => [
+      pdfSafe(row.label),
+      formatPdfPrice(row.saleAmount),
+      formatPdfPrice(row.earnedProfit),
+    ]),
+    foot: [[
+      "Total",
+      formatPdfPrice(finalSale),
+      formatPdfPrice(finalEarned),
+    ]],
+    styles: { fontSize: 8, cellPadding: 2, lineColor: [220, 220, 220], lineWidth: 0.2 },
+    headStyles: { fillColor: [13, 148, 136], textColor: 255, fontStyle: "bold", fontSize: 8 },
+    footStyles: { fillColor: [240, 253, 250], textColor: [15, 118, 110], fontStyle: "bold", fontSize: 8 },
+    columnStyles: {
+      1: { halign: "right" },
+      2: { halign: "right" },
     },
     alternateRowStyles: { fillColor: [248, 248, 250] },
     margin: { left: 14, right: 14 },
