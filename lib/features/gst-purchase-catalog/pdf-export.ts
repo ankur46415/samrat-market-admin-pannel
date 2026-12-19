@@ -10,6 +10,11 @@ import {
   gstLabel,
   gstWiseCatalogCards,
   gstWiseReportData,
+  clampIntegerMargin,
+  earnedProfitAmount,
+  maxIntegerMarginPercent,
+  mrpProfitPercent,
+  profitableAmount,
   saleAmountFromMrp,
   ALL_ORDER_TAGS,
   NO_ORDER_ID,
@@ -30,6 +35,12 @@ function pdfSafe(text: string): string {
 
 function formatPdfPrice(amount: number): string {
   return `Rs. ${amount.toLocaleString("en-IN")}`
+}
+
+function formatPdfProfitPercent(mrpValue: number, taxable: number): string {
+  const pct = mrpProfitPercent(mrpValue, taxable)
+  if (pct == null) return "—"
+  return `${pct.toFixed(2)}%`
 }
 
 async function loadLogoDataUrl(): Promise<string | null> {
@@ -544,24 +555,32 @@ export function gstSaleRecordTitle(orderTag: string): string {
   return `Samrat Market GST sale record of ${tag}`
 }
 
-/** GST sale record PDF: summary columns plus Sale % and Sale Amount. */
+/** GST sale record PDF: summary columns plus Sale % and MRP Sale. */
 export async function downloadGstSaleRecordReport(
   catalogs: GstPurchaseCatalog[],
   orderTag: string,
   configuredPercents: number[],
-  salePercentsByTag: GstSaleRecordPercents
+  salePercentsByTag: GstSaleRecordPercents,
+  marginPercentsByTag: GstSaleRecordPercents = {}
 ): Promise<void> {
   const { slabs, lines } = gstWiseReportData(catalogs, orderTag, configuredPercents)
   const tagPercents = salePercentsByTag[orderTag] ?? {}
+  const tagMargins = marginPercentsByTag[orderTag] ?? {}
   const rows = slabs.map((row) => {
     const salePercent = Number(tagPercents[row.gstKey]) || 0
+    const maxMargin = maxIntegerMarginPercent(row.saleValue, row.taxable)
+    const marginPercent = clampIntegerMargin(Number(tagMargins[row.gstKey]) || 0, maxMargin)
+    const profitAmount = profitableAmount(row.taxable, marginPercent)
     return {
       ...row,
       salePercent,
-      saleAmount: saleAmountFromMrp(row.taxable, salePercent),
+      saleAmount: saleAmountFromMrp(profitAmount, salePercent),
+      marginPercent,
+      profitAmount,
+      earnedProfit: earnedProfitAmount(row.taxable, marginPercent, salePercent),
     }
   })
-  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" })
+  const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" })
   const logoDataUrl = await loadLogoDataUrl()
   const dateStr = new Date().toLocaleDateString("en-IN", {
     day: "2-digit",
@@ -573,6 +592,8 @@ export async function downloadGstSaleRecordReport(
   const gstTotal = roundMoney(rows.reduce((sum, row) => sum + row.gstAmount, 0))
   const mrpTotal = roundMoney(rows.reduce((sum, row) => sum + row.saleValue, 0))
   const saleAmountTotal = roundMoney(rows.reduce((sum, row) => sum + row.saleAmount, 0))
+  const profitAmountTotal = roundMoney(rows.reduce((sum, row) => sum + row.profitAmount, 0))
+  const earnedProfitTotal = roundMoney(rows.reduce((sum, row) => sum + row.earnedProfit, 0))
 
   addPdfHeader(
     doc,
@@ -584,32 +605,55 @@ export async function downloadGstSaleRecordReport(
 
   autoTable(doc, {
     startY: 49,
-    head: [["GST", "Taxable", "GST Amt", "MRP Sale", "Sale %", "Sale Amount"]],
+    head: [[
+      "GST",
+      "Taxable",
+      "GST Amt",
+      "MRP Value",
+      "MRP Profit %",
+      "Margin %",
+      "Profitable Amount",
+      "Sale %",
+      "MRP Sale",
+      "Earned Profit",
+    ]],
     body: rows.map((row) => [
       pdfSafe(row.label),
       formatPdfPrice(row.taxable),
       formatPdfPrice(row.gstAmount),
       formatPdfPrice(row.saleValue),
+      formatPdfProfitPercent(row.saleValue, row.taxable),
+      row.marginPercent ? `${row.marginPercent}%` : "—",
+      formatPdfPrice(row.profitAmount),
       row.salePercent ? `${row.salePercent}%` : "—",
       formatPdfPrice(row.saleAmount),
+      formatPdfPrice(row.earnedProfit),
     ]),
     foot: [[
       "Total",
       formatPdfPrice(taxableTotal),
       formatPdfPrice(gstTotal),
       formatPdfPrice(mrpTotal),
+      formatPdfProfitPercent(mrpTotal, taxableTotal),
+      "",
+      formatPdfPrice(profitAmountTotal),
       "",
       formatPdfPrice(saleAmountTotal),
+      formatPdfPrice(earnedProfitTotal),
     ]],
-    styles: { fontSize: 9, cellPadding: 2.5, lineColor: [220, 220, 220], lineWidth: 0.2 },
-    headStyles: { fillColor: [13, 148, 136], textColor: 255, fontStyle: "bold", fontSize: 9 },
-    footStyles: { fillColor: [240, 253, 250], textColor: [15, 118, 110], fontStyle: "bold", fontSize: 9 },
+    styles: { fontSize: 8, cellPadding: 2, lineColor: [220, 220, 220], lineWidth: 0.2 },
+    headStyles: { fillColor: [13, 148, 136], textColor: 255, fontStyle: "bold", fontSize: 8 },
+    footStyles: { fillColor: [240, 253, 250], textColor: [15, 118, 110], fontStyle: "bold", fontSize: 8 },
     columnStyles: {
       1: { halign: "right" },
       2: { halign: "right" },
       3: { halign: "right" },
-      4: { halign: "center" },
+      4: { halign: "right" },
       5: { halign: "right" },
+      6: { halign: "right" },
+      7: { halign: "center" },
+      8: { halign: "right" },
+      9: { halign: "right" },
     },
     alternateRowStyles: { fillColor: [248, 248, 250] },
     margin: { left: 14, right: 14 },

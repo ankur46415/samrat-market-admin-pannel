@@ -247,6 +247,41 @@ export function saleAmountFromMrp(baseAmount: number, salePercent: number): numb
   return roundMoney((Number(baseAmount) || 0) * (pct / 100))
 }
 
+/** Margin of MRP Value over Taxable: (MRP Value − Taxable) / MRP Value × 100. */
+export function mrpProfitPercent(mrpValue: number, taxable: number): number | null {
+  const mrp = Number(mrpValue) || 0
+  if (mrp <= 0) return null
+  return roundMoney(((mrp - (Number(taxable) || 0)) / mrp) * 100)
+}
+
+/** Highest whole-number margin allowed: it cannot exceed MRP Profit %. */
+export function maxIntegerMarginPercent(mrpValue: number, taxable: number): number {
+  const pct = mrpProfitPercent(mrpValue, taxable)
+  if (pct == null || pct <= 0) return 0
+  return Math.floor(pct)
+}
+
+export function clampIntegerMargin(raw: number, maxMargin: number): number {
+  const cap = Math.max(0, Math.floor(Number(maxMargin) || 0))
+  if (!Number.isFinite(raw) || raw <= 0) return 0
+  return Math.min(cap, Math.round(raw))
+}
+
+/** Taxable plus the entered margin: Taxable × (1 + margin % / 100). */
+export function profitableAmount(taxable: number, marginPercent: number): number {
+  const base = Number(taxable) || 0
+  const pct = Number.isFinite(marginPercent) && marginPercent > 0 ? marginPercent : 0
+  return roundMoney(base + base * (pct / 100))
+}
+
+/** Margin added on Taxable, then kept only for the Sale % of that amount. */
+export function earnedProfitAmount(taxable: number, marginPercent: number, salePercent: number): number {
+  const base = Number(taxable) || 0
+  const margin = Number.isFinite(marginPercent) && marginPercent > 0 ? marginPercent : 0
+  const sale = Number.isFinite(salePercent) && salePercent > 0 ? salePercent : 0
+  return roundMoney(base * (margin / 100) * (sale / 100))
+}
+
 export const DEFAULT_GST_PERCENTS = [0, 5, 12, 18, 28]
 
 export function normalizeGstPercents(raw: unknown): number[] {
@@ -494,6 +529,95 @@ export function gstWiseReportData(
   })
 
   return { slabs, lines }
+}
+
+export interface AvailableStockGstInput {
+  id?: string
+  name: string
+  stock: number
+  costPrice: number
+  price: number
+  mrp?: number
+  gstPercent?: number
+}
+
+export interface AvailableStockGstRow {
+  gstKey: string
+  label: string
+  gstPercent: number | null
+  items: number
+  qty: number
+  includingGst: number
+  taxable: number
+  gstAmount: number
+  mrpValue: number
+}
+
+function stockMatchName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, " ")
+}
+
+/**
+ * On-hand inventory, grouped by the GST % stored on each product.
+ * Including GST is cost × stock. Taxable is that amount minus GST. MRP is MRP × stock.
+ * Products with no GST % stay in No GST.
+ */
+export function availableStockByGst(
+  products: AvailableStockGstInput[],
+  configuredPercents: number[] = DEFAULT_GST_PERCENTS
+): AvailableStockGstRow[] {
+  const map = new Map<string, AvailableStockGstRow>()
+  const ensure = (key: string, label: string, gstPercent: number | null) => {
+    let row = map.get(key)
+    if (!row) {
+      row = {
+        gstKey: key,
+        label,
+        gstPercent,
+        items: 0,
+        qty: 0,
+        includingGst: 0,
+        taxable: 0,
+        gstAmount: 0,
+        mrpValue: 0,
+      }
+      map.set(key, row)
+    }
+    return row
+  }
+
+  for (const percent of configuredPercents) {
+    const key = gstSlabKey(percent)
+    ensure(key, gstLabel(percent), Math.round(percent * 10) / 10)
+  }
+
+  const seen = new Set<string>()
+  products.forEach((product) => {
+    const qty = Number(product.stock) || 0
+    if (qty <= 0) return
+    const id = product.id || stockMatchName(product.name)
+    if (seen.has(id)) return
+    seen.add(id)
+
+    const gst = product.gstPercent
+    const key = gstSlabKey(gst)
+    const row = ensure(key, gst == null ? "No GST" : gstLabel(gst), gst ?? null)
+    const including = roundMoney((Number(product.costPrice) || 0) * qty)
+    const gstAmount = lineGstAmount(including, gst)
+    const mrpUnit = product.mrp != null && product.mrp > 0 ? product.mrp : Number(product.price) || 0
+    row.items += 1
+    row.qty = roundMoney(row.qty + qty)
+    row.includingGst = roundMoney(row.includingGst + including)
+    row.gstAmount = roundMoney(row.gstAmount + gstAmount)
+    row.taxable = roundMoney(row.taxable + (including - gstAmount))
+    row.mrpValue = roundMoney(row.mrpValue + mrpUnit * qty)
+  })
+
+  return [...map.values()].sort((a, b) => {
+    if (a.gstKey === NO_GST_FILTER) return 1
+    if (b.gstKey === NO_GST_FILTER) return -1
+    return (a.gstPercent ?? 0) - (b.gstPercent ?? 0)
+  })
 }
 
 export function gstWiseCatalogCards(

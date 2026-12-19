@@ -228,3 +228,34 @@ export async function saveGstSaleRecordPercents(percentsByTag: GstSaleRecordPerc
     { merge: true }
   )
 }
+
+export function subscribeGstSaleRecordMarginPercents(
+  onData: (percents: GstSaleRecordPercents) => void,
+  onError?: (error: Error) => void
+) {
+  return onSnapshot(
+    doc(db, col(SETTINGS_COL), SALE_RECORD_DOC),
+    (snap) => {
+      if (!snap.exists()) {
+        onData({})
+        return
+      }
+      onData(normalizeGstSaleRecordPercents(snap.data()?.marginPercentsByTag))
+    },
+    (err) => {
+      console.error("GST sale record margin percents subscribe error:", err)
+      onError?.(err)
+    }
+  )
+}
+
+export async function saveGstSaleRecordMarginPercents(percentsByTag: GstSaleRecordPercents): Promise<void> {
+  await setDoc(
+    doc(db, col(SETTINGS_COL), SALE_RECORD_DOC),
+    {
+      marginPercentsByTag: normalizeGstSaleRecordPercents(percentsByTag),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  )
+}
